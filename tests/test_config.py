@@ -79,7 +79,6 @@ def test_defaults_and_required_load(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 def test_read_client_has_no_trading_methods() -> None:
     allowed = {
         "aclose",
-        "close_listen_key",
         "create_listen_key",
         "keepalive_listen_key",
         "open_algo_orders",
@@ -102,6 +101,9 @@ def test_read_client_has_no_trading_methods() -> None:
     ):
         assert path not in source, path
     assert "/withdraw" not in source
+    assert "close_listen_key" not in source
+    assert '"DELETE"' not in source
+    assert "'DELETE'" not in source
 
 
 def test_existing_debounce_env_still_loads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

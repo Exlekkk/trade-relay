@@ -33,7 +33,7 @@ Create a **dedicated** Binance API key for this bot:
 ## How it works
 
 1. On start (and after every reconnect) the bot takes a REST snapshot of open orders, positions, and open algo / conditional orders.
-2. It keeps a `listenKey` and follows the USD-M futures **user data stream** (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `ALGO_UPDATE`).
+2. It keeps a `listenKey` and follows the USD-M futures **user data stream** (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `ALGO_UPDATE`). On stop or uninstall the bot drops only its websocket; it does not DELETE the account listenKey.
 3. An in-memory book turns those events into a per-trade card (symbol + position side): 开单 / 已改价 / 已开仓 / 已挂平仓 / 已改平仓 / 已减仓 / 已平仓 / 已撤单. Quantity and notional stay off unless configured. A stop-loss line is shown only when a real SL is working; a reduce-only LIMIT is the close-limit (平仓挂单), not an empty TP placeholder.
 4. Every card change, including entry-price and close-limit amendments, updates Telegram immediately.
 5. Telegram `sendMessage` creates the card; later changes on the same trade use `editMessageText`. After 已撤单 or 已平仓, the next trade on that key is a new `sendMessage`. Message ids and the last published status are stored in a local, gitignored state file.

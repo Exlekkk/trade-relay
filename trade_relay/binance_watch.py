@@ -3,7 +3,8 @@
 This module intentionally exposes no trading methods. The REST client can
 create/keep-alive a listenKey and GET open orders, positions, and open algo
 orders. It never calls order placement, cancel, transfer, or withdrawal
-endpoints.
+endpoints. On stop or shutdown it only drops the local websocket; it does
+not DELETE the account listenKey.
 
 Event field names follow the official USD-M futures user-data stream:
 
@@ -64,7 +65,7 @@ class BinanceReadError(RuntimeError):
 
 
 class BinanceReadClient:
-    """Signed GET + listenKey management for USD-M futures. No trading APIs."""
+    """Signed GET + listenKey create/keepalive for USD-M futures. No trading APIs."""
 
     def __init__(
         self,
@@ -100,17 +101,6 @@ class BinanceReadClient:
             signed=False,
             params={"listenKey": listen_key},
         )
-
-    async def close_listen_key(self, listen_key: str) -> None:
-        try:
-            await self._request(
-                "DELETE",
-                "/fapi/v1/listenKey",
-                signed=False,
-                params={"listenKey": listen_key},
-            )
-        except BinanceReadError as exc:
-            logger.warning("Failed to close listenKey: %s", exc)
 
     async def open_orders(self) -> list[WorkingOrder]:
         payload = await self._request("GET", "/fapi/v1/openOrders", signed=True)
@@ -393,8 +383,11 @@ class UserDataWatch:
                 except asyncio.TimeoutError:
                     pass
                 backoff = min(backoff * 2, 30.0)
+        # Leave the account listenKey in place. Only the local websocket
+        # is dropped (the session already closed it). A leftover key expires
+        # on Binance's side without keepalive.
         if self._listen_key:
-            await self._client.close_listen_key(self._listen_key)
+            logger.info("User data watch stopped; listenKey left in place, websocket dropped")
             self._listen_key = None
 
     async def _session(self) -> None:
