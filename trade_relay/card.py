@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from html import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from trade_relay.models import CardStatus, TradeCardState, format_decimal
+from trade_relay.models import ZERO, CardStatus, TradeCardState, format_decimal
 
 STATUS_LABELS = {
     CardStatus.PLANNED: "开单",
@@ -17,6 +18,16 @@ STATUS_LABELS = {
     CardStatus.REDUCED: "已减仓",
     CardStatus.CLOSED: "已平仓",
     CardStatus.CANCELED: "已撤单",
+}
+
+STATUS_EMOJI = {
+    CardStatus.PLANNED: "📌",
+    CardStatus.AMENDED: "📌",
+    CardStatus.CANCELED: "❌",
+    CardStatus.FILLED: "✅",
+    CardStatus.CLOSE_WORKING: "🎯",
+    CardStatus.CLOSE_AMENDED: "🎯",
+    CardStatus.REDUCED: "✂️",
 }
 
 SIDE_LABELS = {
@@ -30,6 +41,9 @@ CLOSE_KIND_LABELS = {
     "limit": "限价",
     "market": "市价",
 }
+
+_PCT_QUANTUM = Decimal("0.01")
+_HUNDRED = Decimal("100")
 
 
 def _tz(name: str) -> ZoneInfo:
@@ -60,6 +74,41 @@ def _line(label: str, value: str) -> str:
     return f"{_pad_label(label)}{value}"
 
 
+def price_change_pct(side: str, entry: Decimal | None, price: Decimal | None) -> Decimal | None:
+    """Return signed percent change vs entry (not ROE). None if either price is missing."""
+    if entry is None or price is None or entry == ZERO:
+        return None
+    if side in {"SHORT", "SELL"}:
+        change = (entry - price) / entry
+    else:
+        change = (price - entry) / entry
+    return (change * _HUNDRED).quantize(_PCT_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+def format_price_change(pct: Decimal) -> str:
+    """Label a price move as 涨跌, never as 收益率/ROE."""
+    sign = "+" if pct >= 0 else ""
+    return f"涨跌 {sign}{format(pct, 'f')}%"
+
+
+def _closed_emoji(pct: Decimal | None) -> str:
+    if pct is None or pct == ZERO:
+        return "➖"
+    return "📈" if pct > 0 else "📉"
+
+
+def _status_emoji(card: TradeCardState, closed_pct: Decimal | None) -> str:
+    if card.status == CardStatus.CLOSED:
+        return _closed_emoji(closed_pct)
+    return STATUS_EMOJI.get(card.status, "")
+
+
+def _with_change(value: str, pct: Decimal | None) -> str:
+    if pct is None:
+        return value
+    return f"{value}  {format_price_change(pct)}"
+
+
 def render_card(
     card: TradeCardState,
     *,
@@ -71,8 +120,17 @@ def render_card(
     side = SIDE_LABELS.get(card.side, card.side)
     status = STATUS_LABELS.get(card.status, card.status.value)
     symbol = escape(card.symbol)
+    close_pct = None
+    if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
+        close_pct = price_change_pct(card.side, card.filled_entry, card.working_close)
+    elif card.status == CardStatus.CLOSED:
+        close_pct = price_change_pct(card.side, card.filled_entry, card.filled_close)
+    emoji = _status_emoji(card, close_pct)
+    title = f"{symbol}  {escape(side)} · {escape(status)}"
+    if emoji:
+        title = f"{emoji} {title}"
     lines = [
-        f"{symbol}  {escape(side)} · {escape(status)}",
+        title,
         "",
     ]
 
@@ -98,7 +156,8 @@ def render_card(
 
     if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
         if card.working_close is not None:
-            lines.append(escape(_line("平仓挂单", format_decimal(card.working_close))))
+            price = format_decimal(card.working_close)
+            lines.append(escape(_line("平仓挂单", _with_change(price, close_pct))))
         if card.status == CardStatus.CLOSE_AMENDED and card.previous_close is not None:
             lines.append(escape(_line("改前", format_decimal(card.previous_close))))
 
@@ -106,7 +165,7 @@ def render_card(
         price = format_decimal(card.filled_close)
         kind = CLOSE_KIND_LABELS.get(card.close_kind or "", "")
         value = f"{price}（{kind}）" if kind else price
-        lines.append(escape(_line("平仓价", value)))
+        lines.append(escape(_line("平仓价", _with_change(value, close_pct))))
 
     if card.stop_loss is not None:
         lines.append(escape(_line("止损", format_decimal(card.stop_loss))))
