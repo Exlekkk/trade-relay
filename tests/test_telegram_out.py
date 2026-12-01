@@ -162,3 +162,109 @@ async def _restart_after_terminal(tmp_path, terminal: CardStatus) -> None:
     assert sink2.message_id_for(key) == 6608
     assert _methods(store)[-1] == "sendMessage"
     await client2.aclose()
+
+
+def test_close_notice_sent_once_and_skipped_for_cancel(tmp_path) -> None:
+    asyncio.run(_close_notice(tmp_path))
+
+
+async def _close_notice(tmp_path) -> None:
+    store: dict[str, Any] = {"next_id": 300}
+    transport = httpx.MockTransport(_handler_factory(store))
+    client = httpx.AsyncClient(transport=transport)
+    state_file = tmp_path / "state.json"
+    sink = TelegramCardSink("demo-token", "-100", state_file, client=client)
+    key = "ETHUSDT:BOTH"
+    await sink.publish(key, "<b>open</b>", status=CardStatus.FILLED)
+    await sink.publish(key, "<b>reduced</b>", status=CardStatus.REDUCED)
+    assert sink.close_notice_sent(key) is False
+    first = await sink.publish_close_notice(key, "<b>notice</b>")
+    # notice before close should still only send once; in app we only call on CLOSED
+    second = await sink.publish_close_notice(key, "<b>notice again</b>")
+    assert first == second == 301
+    assert sink.close_notice_id_for(key) == 301
+    assert _methods(store).count("sendMessage") == 2
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["close_notice_ids"][key] == 301
+    assert "next_tag" not in raw
+    assert "tags" not in raw
+    await client.aclose()
+
+    client2 = httpx.AsyncClient(transport=transport)
+    sink2 = TelegramCardSink("demo-token", "-100", state_file, client=client2)
+    assert sink2.close_notice_sent(key) is True
+    third = await sink2.publish_close_notice(key, "<b>after restart</b>")
+    assert third == 301
+    assert _methods(store).count("sendMessage") == 2
+    await client2.aclose()
+
+
+def test_canceled_trade_does_not_need_close_notice(tmp_path) -> None:
+    asyncio.run(_canceled(tmp_path))
+
+
+async def _canceled(tmp_path) -> None:
+    store: dict[str, Any] = {"next_id": 400}
+    transport = httpx.MockTransport(_handler_factory(store))
+    client = httpx.AsyncClient(transport=transport)
+    sink = TelegramCardSink("demo-token", "-100", tmp_path / "state.json", client=client)
+    key = "BTCUSDT:SHORT"
+    await sink.publish(key, "<b>open</b>", status=CardStatus.PLANNED)
+    await sink.publish(key, "<b>canceled</b>", status=CardStatus.CANCELED)
+    assert sink.close_notice_sent(key) is False
+    assert _methods(store) == ["sendMessage", "editMessageText"]
+    await client.aclose()
+
+
+def test_new_cycle_allows_a_new_close_notice(tmp_path) -> None:
+    asyncio.run(_new_cycle_notice(tmp_path))
+
+
+async def _new_cycle_notice(tmp_path) -> None:
+    store: dict[str, Any] = {"next_id": 500}
+    transport = httpx.MockTransport(_handler_factory(store))
+    client = httpx.AsyncClient(transport=transport)
+    sink = TelegramCardSink("demo-token", "-100", tmp_path / "state.json", client=client)
+    key = "BTCUSDT:BOTH"
+    await sink.publish(key, "<b>filled</b>", status=CardStatus.FILLED)
+    await sink.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)
+    first = await sink.publish_close_notice(key, "<b>notice-1</b>")
+    assert first == 501
+    await sink.publish(key, "<b>open</b>", status=CardStatus.PLANNED)
+    assert sink.close_notice_sent(key) is False
+    await sink.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)
+    second = await sink.publish_close_notice(key, "<b>notice-2</b>")
+    assert second == 503
+    assert second != first
+    await client.aclose()
+
+
+
+def test_opened_at_persists_and_resets_on_new_cycle(tmp_path) -> None:
+    asyncio.run(_opened_at(tmp_path))
+
+
+async def _opened_at(tmp_path) -> None:
+    store: dict[str, Any] = {"next_id": 800}
+    transport = httpx.MockTransport(_handler_factory(store))
+    client = httpx.AsyncClient(transport=transport)
+    state_file = tmp_path / "state.json"
+    sink = TelegramCardSink("demo-token", "-100", state_file, client=client)
+    key = "BTCUSDT:BOTH"
+    sink.remember_opened_at(key, 200)
+    sink.remember_opened_at(key, 350)
+    await sink.publish(key, "<b>filled</b>", status=CardStatus.FILLED)
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["opened_at"][key] == 200
+    await client.aclose()
+
+    client2 = httpx.AsyncClient(transport=transport)
+    sink2 = TelegramCardSink("demo-token", "-100", state_file, client=client2)
+    assert sink2.opened_at_for(key) == 200
+    await sink2.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)
+    assert sink2.opened_at_for(key) == 200
+    await sink2.publish(key, "<b>open</b>", status=CardStatus.PLANNED)
+    assert sink2.opened_at_for(key) is None
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert key not in raw.get("opened_at", {})
+    await client2.aclose()

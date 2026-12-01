@@ -6,13 +6,14 @@ import argparse
 import asyncio
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from trade_relay.binance_watch import BinanceReadClient, UserDataWatch
 from trade_relay.book import AccountBook, CardChange
 from trade_relay.card import render_card
 from trade_relay.config import Config, ConfigError, load_config
-from trade_relay.models import TradeCardState
+from trade_relay.models import CardStatus, TradeCardState
 from trade_relay.telegram_out import TelegramCardSink
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,11 @@ class TradeRelayApp:
         await self._publish(change.card)
 
     async def _publish(self, card: TradeCardState) -> None:
+        opened = card.opened_event_time or self.telegram.opened_at_for(card.key) or 0
+        if opened and opened != card.opened_event_time:
+            card = replace(card, opened_event_time=opened)
+        if card.opened_event_time:
+            self.telegram.remember_opened_at(card.key, card.opened_event_time)
         html = render_card(
             card,
             show_size=self.config.show_size,
@@ -77,6 +83,25 @@ class TradeRelayApp:
             )
         except Exception:
             logger.exception("Failed to publish card %s", card.key)
+            return
+        if card.status != CardStatus.CLOSED or self.telegram.close_notice_sent(card.key):
+            return
+        notice_html = render_card(
+            card,
+            show_size=self.config.show_size,
+            show_notional=self.config.show_notional,
+            display_tz=self.config.display_tz,
+            closed_notice=True,
+        )
+        try:
+            notice_id = await self.telegram.publish_close_notice(card.key, notice_html)
+            logger.info(
+                "Sent close notice %s message_id=%s",
+                card.key,
+                notice_id,
+            )
+        except Exception:
+            logger.exception("Failed to send close notice %s", card.key)
 
 
 def main(argv: list[str] | None = None) -> None:

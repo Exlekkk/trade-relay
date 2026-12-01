@@ -42,8 +42,7 @@ CLOSE_KIND_LABELS = {
     "market": "市价",
 }
 
-_PCT_QUANTUM = Decimal("0.01")
-_HUNDRED = Decimal("100")
+_USDT_QUANTUM = Decimal("0.01")
 
 
 def _tz(name: str) -> ZoneInfo:
@@ -74,39 +73,86 @@ def _line(label: str, value: str) -> str:
     return f"{_pad_label(label)}{value}"
 
 
-def price_change_pct(side: str, entry: Decimal | None, price: Decimal | None) -> Decimal | None:
-    """Return signed percent change vs entry (not ROE). None if either price is missing."""
-    if entry is None or price is None or entry == ZERO:
+def fallback_realized_pnl(
+    side: str,
+    entry: Decimal | None,
+    close: Decimal | None,
+    quantity: Decimal | None,
+) -> Decimal | None:
+    """USD-M linear PnL when the stream did not provide realized profit."""
+    if entry is None or close is None or quantity is None or quantity == ZERO:
         return None
     if side in {"SHORT", "SELL"}:
-        change = (entry - price) / entry
-    else:
-        change = (price - entry) / entry
-    return (change * _HUNDRED).quantize(_PCT_QUANTUM, rounding=ROUND_HALF_UP)
+        return (entry - close) * quantity
+    return (close - entry) * quantity
 
 
-def format_price_change(pct: Decimal) -> str:
-    """Label a price move as 涨跌, never as 收益率/ROE."""
-    sign = "+" if pct >= 0 else ""
-    return f"涨跌 {sign}{format(pct, 'f')}%"
+def display_realized_pnl(card: TradeCardState) -> Decimal | None:
+    """Closed-card USDT PnL: prefer accumulated exchange ``rp``, else the formula."""
+    if card.status != CardStatus.CLOSED:
+        return None
+    if card.realized_pnl is not None:
+        return card.realized_pnl
+    return fallback_realized_pnl(card.side, card.filled_entry, card.filled_close, card.quantity)
 
 
-def _closed_emoji(pct: Decimal | None) -> str:
-    if pct is None or pct == ZERO:
+def format_realized_pnl(amount: Decimal) -> str:
+    quantized = amount.quantize(_USDT_QUANTUM, rounding=ROUND_HALF_UP)
+    sign = "+" if quantized >= 0 else ""
+    return f"{sign}{format(quantized, 'f')} USDT"
+
+
+def format_hold_duration(opened_ms: int, closed_ms: int) -> str | None:
+    """Format first-fill to full-close duration; None if timestamps are missing."""
+    if opened_ms <= 0 or closed_ms <= 0 or closed_ms < opened_ms:
+        return None
+    total_minutes = (closed_ms - opened_ms) // 60_000
+    if total_minutes < 1:
+        return "不足1分"
+    days, rem = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}天")
+    if hours:
+        parts.append(f"{hours}小时")
+    if minutes:
+        parts.append(f"{minutes}分")
+    return "".join(parts) or None
+
+
+def _closed_emoji(amount: Decimal | None) -> str:
+    if amount is None or amount == ZERO:
         return "➖"
-    return "📈" if pct > 0 else "📉"
+    return "📈" if amount > 0 else "📉"
 
 
-def _status_emoji(card: TradeCardState, closed_pct: Decimal | None) -> str:
+def _status_emoji(card: TradeCardState, closed_pnl: Decimal | None) -> str:
     if card.status == CardStatus.CLOSED:
-        return _closed_emoji(closed_pct)
+        return _closed_emoji(closed_pnl)
     return STATUS_EMOJI.get(card.status, "")
 
 
-def _with_change(value: str, pct: Decimal | None) -> str:
-    if pct is None:
-        return value
-    return f"{value}  {format_price_change(pct)}"
+def _closed_notice_emoji(amount: Decimal | None) -> str:
+    """Brighter close-notice marks: green / red / white circle."""
+    if amount is None or amount == ZERO:
+        return "⚪"
+    return "🟢" if amount > 0 else "🔴"
+
+
+# Fixed type tags, not per-trade numbers. Main card is always alpha;
+# the close-notice message is always beta.
+MAIN_CARD_TAG = "α"
+CLOSE_NOTICE_TAG = "β"
+
+
+def top_right_tag_line(tag: str) -> str:
+    """Put a short type tag on its own first line at the top-right.
+
+    Telegram HTML has no text-align, so this uses a right-to-left
+    embedding (U+202B ... U+202C) around the tag.
+    """
+    return f"‫{escape(tag)}‬"
 
 
 def render_card(
@@ -115,21 +161,24 @@ def render_card(
     show_size: bool = False,
     show_notional: bool = False,
     display_tz: str = "Asia/Shanghai",
+    closed_notice: bool = False,
 ) -> str:
     """Return Telegram HTML for one live trade card."""
     side = SIDE_LABELS.get(card.side, card.side)
     status = STATUS_LABELS.get(card.status, card.status.value)
     symbol = escape(card.symbol)
-    close_pct = None
-    if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
-        close_pct = price_change_pct(card.side, card.filled_entry, card.working_close)
-    elif card.status == CardStatus.CLOSED:
-        close_pct = price_change_pct(card.side, card.filled_entry, card.filled_close)
-    emoji = _status_emoji(card, close_pct)
+    closed_pnl = display_realized_pnl(card)
+    if closed_notice:
+        emoji = _closed_notice_emoji(closed_pnl)
+        tag = CLOSE_NOTICE_TAG
+    else:
+        emoji = _status_emoji(card, closed_pnl)
+        tag = MAIN_CARD_TAG
     title = f"{symbol}  {escape(side)} · {escape(status)}"
     if emoji:
         title = f"{emoji} {title}"
     lines = [
+        top_right_tag_line(tag),
         title,
         "",
     ]
@@ -157,7 +206,7 @@ def render_card(
     if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
         if card.working_close is not None:
             price = format_decimal(card.working_close)
-            lines.append(escape(_line("平仓挂单", _with_change(price, close_pct))))
+            lines.append(escape(_line("平仓挂单", price)))
         if card.status == CardStatus.CLOSE_AMENDED and card.previous_close is not None:
             lines.append(escape(_line("改前", format_decimal(card.previous_close))))
 
@@ -165,7 +214,10 @@ def render_card(
         price = format_decimal(card.filled_close)
         kind = CLOSE_KIND_LABELS.get(card.close_kind or "", "")
         value = f"{price}（{kind}）" if kind else price
-        lines.append(escape(_line("平仓价", _with_change(value, close_pct))))
+        lines.append(escape(_line("平仓价", value)))
+
+    if card.status == CardStatus.CLOSED and closed_pnl is not None:
+        lines.append(escape(_line("收益", format_realized_pnl(closed_pnl))))
 
     if card.stop_loss is not None:
         lines.append(escape(_line("止损", format_decimal(card.stop_loss))))
@@ -175,8 +227,14 @@ def render_card(
     if show_notional and card.notional is not None:
         lines.append(escape(f"{_pad_label('名义价值')}{format_decimal(card.notional)} USDT"))
 
+    # Holding time is only on the close-notice (β), between 收益 and update.
+    if closed_notice:
+        hold = format_hold_duration(card.opened_event_time, card.updated_event_time)
+        if hold:
+            lines.append(escape(_line("持仓时间", hold)))
+
     # Drop a trailing blank line when the body has no price rows.
     if lines[-1] == "":
         lines.pop()
-    lines.append(escape(f"更新 {_when(card, display_tz)}"))
+    lines.append(escape(f"update {_when(card, display_tz)}"))
     return "\n".join(lines)

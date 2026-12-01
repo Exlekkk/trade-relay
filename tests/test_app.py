@@ -14,10 +14,30 @@ from trade_relay.models import CardChange, CardStatus, ChangeReason, TradeCardSt
 class FakeSink:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, CardStatus | None]] = []
+        self.notices: list[tuple[str, str]] = []
+        self._notice_sent: set[str] = set()
+        self._opened_at: dict[str, int] = {}
+
+    def close_notice_sent(self, key: str) -> bool:
+        return key in self._notice_sent
+
+    def opened_at_for(self, key: str) -> int | None:
+        value = self._opened_at.get(key)
+        return value if value else None
+
+    def remember_opened_at(self, key: str, event_time: int) -> None:
+        if event_time <= 0 or key in self._opened_at:
+            return
+        self._opened_at[key] = event_time
 
     async def publish(self, key: str, html: str, status: CardStatus | None = None) -> int:
         self.calls.append((key, html, status))
         return len(self.calls)
+
+    async def publish_close_notice(self, key: str, html: str) -> int:
+        self.notices.append((key, html))
+        self._notice_sent.add(key)
+        return 900 + len(self.notices)
 
     async def aclose(self) -> None:
         return None
@@ -65,4 +85,109 @@ async def _amend_immediate(tmp_path: Path, reason: ChangeReason, status: CardSta
     assert len(sink.calls) == 1
     assert sink.calls[0][0] == card.key
     assert sink.calls[0][2] == status
+    await app.client.aclose()
+
+
+def _closed_card() -> TradeCardState:
+    return TradeCardState(
+        key="BTCUSDT:LONG",
+        symbol="BTCUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.CLOSED,
+        filled_entry=Decimal("61696.1"),
+        filled_close=Decimal("62367.7"),
+        close_kind="limit",
+        realized_pnl=Decimal("67.16"),
+        updated_event_time=1795757100000,
+    )
+
+
+def test_full_close_edits_main_and_sends_notice_once(tmp_path: Path) -> None:
+    asyncio.run(_close_notice_once(tmp_path))
+
+
+async def _close_notice_once(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    app.telegram = sink
+    card = _closed_card()
+    await app._route(CardChange(key=card.key, reason=ChangeReason.CLOSE_FILL, card=card))
+    await app._route(CardChange(key=card.key, reason=ChangeReason.CLOSED, card=card))
+    assert len(sink.calls) == 2
+    assert all(call[2] == CardStatus.CLOSED for call in sink.calls)
+    from trade_relay.card import MAIN_CARD_TAG, CLOSE_NOTICE_TAG, top_right_tag_line
+
+    main = sink.calls[0][1]
+    notice = sink.notices[0][1]
+    assert main.startswith(top_right_tag_line(MAIN_CARD_TAG) + "\n")
+    assert "📈 BTCUSDT  做多 · 已平仓" in main
+    assert "β" not in main
+    assert "收益      +67.16 USDT" in main
+    assert len(sink.notices) == 1
+    assert notice.startswith(top_right_tag_line(CLOSE_NOTICE_TAG) + "\n")
+    assert "🟢 BTCUSDT  做多 · 已平仓" in notice
+    assert "α" not in notice
+    assert "📈" not in notice
+    assert "收益      +67.16 USDT" in notice
+    await app.client.aclose()
+
+
+def test_reduced_and_canceled_do_not_send_close_notice(tmp_path: Path) -> None:
+    asyncio.run(_no_notice(tmp_path))
+
+
+async def _no_notice(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    app.telegram = sink
+    reduced = TradeCardState(
+        key="BTCUSDT:LONG",
+        symbol="BTCUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.REDUCED,
+        filled_entry=Decimal("61696.1"),
+        working_close=Decimal("62367.7"),
+    )
+    canceled = _card(status=CardStatus.CANCELED)
+    await app._route(CardChange(key=reduced.key, reason=ChangeReason.FILL, card=reduced))
+    await app._route(CardChange(key=canceled.key, reason=ChangeReason.ENTRY_CANCELED, card=canceled))
+    assert len(sink.calls) == 2
+    assert sink.notices == []
+    assert "收益" not in sink.calls[0][1]
+    await app.client.aclose()
+
+
+
+def test_close_notice_includes_hold_time_from_persisted_open(tmp_path: Path) -> None:
+    asyncio.run(_notice_hold_time(tmp_path))
+
+
+async def _notice_hold_time(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    app.telegram = sink
+    opened = 1795757100000  # 2026-11-27 13:25 Asia/Shanghai
+    closed = opened + 84 * 60 * 1000
+    card = TradeCardState(
+        key="BTCUSDT:LONG",
+        symbol="BTCUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.CLOSED,
+        filled_entry=Decimal("61696.1"),
+        filled_close=Decimal("62367.7"),
+        close_kind="limit",
+        realized_pnl=Decimal("67.16"),
+        updated_event_time=closed,
+    )
+    sink.remember_opened_at(card.key, opened)
+    await app._route(CardChange(key=card.key, reason=ChangeReason.CLOSED, card=card))
+    main = sink.calls[0][1]
+    notice = sink.notices[0][1]
+    assert "持仓时间" not in main
+    assert "收益      +67.16 USDT" in main
+    assert "持仓时间  1小时24分" in notice
+    assert notice.index("收益      +67.16 USDT") < notice.index("持仓时间  1小时24分") < notice.index("update")
     await app.client.aclose()

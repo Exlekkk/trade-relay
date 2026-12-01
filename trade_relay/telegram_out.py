@@ -27,7 +27,8 @@ class TelegramCardSink:
 
     After a card is published as canceled or closed, the next new trade on
     the same key starts a fresh Telegram message instead of editing the
-    finished card. Last status is persisted so this survives a restart.
+    finished card. Last status and whether a close notice was already
+    sent are persisted so this survives a restart.
     """
 
     def __init__(
@@ -44,6 +45,7 @@ class TelegramCardSink:
         self._client = client
         self._owns_client = client is None
         self._state = self._load_state()
+        self._prepared_new_cycles: set[str] = set()
 
     async def aclose(self) -> None:
         if self._owns_client and self._client is not None:
@@ -56,6 +58,39 @@ class TelegramCardSink:
     def last_status_for(self, key: str) -> Optional[str]:
         return self._state.last_statuses.get(key)
 
+    def close_notice_sent(self, key: str) -> bool:
+        return key in self._state.close_notice_ids
+
+    def close_notice_id_for(self, key: str) -> Optional[int]:
+        return self._state.close_notice_ids.get(key)
+
+    def opened_at_for(self, key: str) -> Optional[int]:
+        value = self._state.opened_at.get(key)
+        return value if isinstance(value, int) and value > 0 else None
+
+    def remember_opened_at(self, key: str, event_time: int) -> None:
+        """Persist the first entry-fill time of the current cycle."""
+        if event_time <= 0:
+            return
+        existing = self._state.opened_at.get(key)
+        if isinstance(existing, int) and existing > 0:
+            return
+        self._state.opened_at[key] = event_time
+        self._save_state()
+
+    def _prepare_cycle(self, key: str, status_value: Optional[str]) -> None:
+        if not _should_open_new_message(self._state.last_statuses.get(key), status_value):
+            return
+        if key in self._prepared_new_cycles:
+            return
+        self._begin_new_cycle(key)
+        self._prepared_new_cycles.add(key)
+
+    def _begin_new_cycle(self, key: str) -> None:
+        self._state.message_ids.pop(key, None)
+        self._state.close_notice_ids.pop(key, None)
+        self._state.opened_at.pop(key, None)
+
     async def publish(
         self,
         key: str,
@@ -64,8 +99,7 @@ class TelegramCardSink:
     ) -> int:
         """Edit the existing card for ``key``, or send a new message."""
         status_value = _status_value(status)
-        if _should_open_new_message(self._state.last_statuses.get(key), status_value):
-            self._state.message_ids.pop(key, None)
+        self._prepare_cycle(key, status_value)
         existing = self._state.message_ids.get(key)
         if existing is not None:
             try:
@@ -81,10 +115,21 @@ class TelegramCardSink:
         self._remember(key, message_id, status_value)
         return message_id
 
+    async def publish_close_notice(self, key: str, html: str) -> Optional[int]:
+        """Send one close-notice message per cycle; no-op if already sent."""
+        existing = self._state.close_notice_ids.get(key)
+        if existing is not None:
+            return existing
+        message_id = await self._send(html)
+        self._state.close_notice_ids[key] = message_id
+        self._save_state()
+        return message_id
+
     def _remember(self, key: str, message_id: int, status: Optional[str]) -> None:
         self._state.message_ids[key] = message_id
         if status:
             self._state.last_statuses[key] = status
+        self._prepared_new_cycles.discard(key)
         self._save_state()
 
     async def _client_obj(self) -> httpx.AsyncClient:
@@ -161,7 +206,24 @@ class TelegramCardSink:
             for key, value in raw_statuses.items():
                 if isinstance(value, str) and value:
                     statuses[str(key)] = value
-        return LocalRelayState(message_ids=parsed, last_statuses=statuses)
+        close_notice_ids: dict[str, int] = {}
+        raw_notices = raw.get("close_notice_ids") or {}
+        if isinstance(raw_notices, dict):
+            for key, value in raw_notices.items():
+                if isinstance(value, int):
+                    close_notice_ids[str(key)] = value
+        opened_at: dict[str, int] = {}
+        raw_opened = raw.get("opened_at") or {}
+        if isinstance(raw_opened, dict):
+            for key, value in raw_opened.items():
+                if isinstance(value, int) and value > 0:
+                    opened_at[str(key)] = value
+        return LocalRelayState(
+            message_ids=parsed,
+            last_statuses=statuses,
+            close_notice_ids=close_notice_ids,
+            opened_at=opened_at,
+        )
 
     def _save_state(self) -> None:
         path = self._state_file
@@ -170,6 +232,8 @@ class TelegramCardSink:
         payload = {
             "message_ids": self._state.message_ids,
             "last_statuses": self._state.last_statuses,
+            "close_notice_ids": self._state.close_notice_ids,
+            "opened_at": self._state.opened_at,
         }
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(path)
@@ -193,3 +257,4 @@ def _should_open_new_message(last_status: Optional[str], new_status: Optional[st
 def _is_not_modified(exc: TelegramError) -> bool:
     text = str(exc).lower()
     return "message is not modified" in text
+
