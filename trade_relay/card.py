@@ -114,20 +114,34 @@ def _status_emoji(card: TradeCardState, closed_pnl: Decimal | None) -> str:
     return STATUS_EMOJI.get(card.status, "")
 
 
+def _closed_notice_emoji(amount: Decimal | None) -> str:
+    """Brighter close-notice marks: green / red / white circle."""
+    if amount is None or amount == ZERO:
+        return "⚪"
+    return "🟢" if amount > 0 else "🔴"
+
+
 def render_card(
     card: TradeCardState,
     *,
     show_size: bool = False,
     show_notional: bool = False,
     display_tz: str = "Asia/Shanghai",
+    tag: str | None = None,
+    closed_notice: bool = False,
 ) -> str:
     """Return Telegram HTML for one live trade card."""
     side = SIDE_LABELS.get(card.side, card.side)
     status = STATUS_LABELS.get(card.status, card.status.value)
     symbol = escape(card.symbol)
     closed_pnl = display_realized_pnl(card)
-    emoji = _status_emoji(card, closed_pnl)
+    if closed_notice:
+        emoji = _closed_notice_emoji(closed_pnl)
+    else:
+        emoji = _status_emoji(card, closed_pnl)
     title = f"{symbol}  {escape(side)} · {escape(status)}"
+    if tag:
+        title = f"{title}  {escape(tag)}"
     if emoji:
         title = f"{emoji} {title}"
     lines = [
