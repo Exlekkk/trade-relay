@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from trade_relay.models import CardStatus
-from trade_relay.telegram_out import TelegramCardSink, format_tag
+from trade_relay.telegram_out import TelegramCardSink
 
 
 def _handler_factory(store: dict[str, Any]):
@@ -164,47 +164,6 @@ async def _restart_after_terminal(tmp_path, terminal: CardStatus) -> None:
     await client2.aclose()
 
 
-def test_format_tag_uses_arabic_digits_and_expands() -> None:
-    assert format_tag(1) == "#01"
-    assert format_tag(9) == "#09"
-    assert format_tag(12) == "#12"
-    assert format_tag(100) == "#100"
-
-
-def test_tag_persists_and_increments_on_new_cycle(tmp_path) -> None:
-    asyncio.run(_tags(tmp_path))
-
-
-async def _tags(tmp_path) -> None:
-    store: dict[str, Any] = {"next_id": 10}
-    transport = httpx.MockTransport(_handler_factory(store))
-    client = httpx.AsyncClient(transport=transport)
-    state_file = tmp_path / "state.json"
-    sink = TelegramCardSink("demo-token", "-100", state_file, client=client)
-    key = "BTCUSDT:LONG"
-    assert sink.tag_for(key, CardStatus.PLANNED) == "#01"
-    await sink.publish(key, "<b>open</b>", status=CardStatus.PLANNED)
-    assert sink.tag_for(key, CardStatus.FILLED) == "#01"
-    await sink.publish(key, "<b>filled</b>", status=CardStatus.FILLED)
-    await sink.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)
-    assert sink.tag_for(key, CardStatus.CLOSED) == "#01"
-    raw = json.loads(state_file.read_text(encoding="utf-8"))
-    assert raw["tags"][key] == "#01"
-    assert raw["next_tag"] == 2
-    await client.aclose()
-
-    client2 = httpx.AsyncClient(transport=transport)
-    sink2 = TelegramCardSink("demo-token", "-100", state_file, client=client2)
-    assert sink2.tag_for(key, CardStatus.CLOSED) == "#01"
-    assert sink2.tag_for(key, CardStatus.PLANNED) == "#02"
-    await sink2.publish(key, "<b>open again</b>", status=CardStatus.PLANNED)
-    assert sink2.tag_for(key, CardStatus.PLANNED) == "#02"
-    raw2 = json.loads(state_file.read_text(encoding="utf-8"))
-    assert raw2["tags"][key] == "#02"
-    assert raw2["next_tag"] == 3
-    await client2.aclose()
-
-
 def test_close_notice_sent_once_and_skipped_for_cancel(tmp_path) -> None:
     asyncio.run(_close_notice(tmp_path))
 
@@ -227,6 +186,8 @@ async def _close_notice(tmp_path) -> None:
     assert _methods(store).count("sendMessage") == 2
     raw = json.loads(state_file.read_text(encoding="utf-8"))
     assert raw["close_notice_ids"][key] == 301
+    assert "next_tag" not in raw
+    assert "tags" not in raw
     await client.aclose()
 
     client2 = httpx.AsyncClient(transport=transport)
@@ -265,12 +226,10 @@ async def _new_cycle_notice(tmp_path) -> None:
     client = httpx.AsyncClient(transport=transport)
     sink = TelegramCardSink("demo-token", "-100", tmp_path / "state.json", client=client)
     key = "BTCUSDT:BOTH"
-    sink.tag_for(key, CardStatus.FILLED)
     await sink.publish(key, "<b>filled</b>", status=CardStatus.FILLED)
     await sink.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)
     first = await sink.publish_close_notice(key, "<b>notice-1</b>")
     assert first == 501
-    assert sink.tag_for(key, CardStatus.PLANNED) == "#02"
     await sink.publish(key, "<b>open</b>", status=CardStatus.PLANNED)
     assert sink.close_notice_sent(key) is False
     await sink.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)

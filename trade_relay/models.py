@@ -268,10 +268,8 @@ class CardChange:
 
 @dataclass
 class LocalRelayState:
-    """Persisted Telegram message ids, tags, and last published card status."""
+    """Persisted Telegram message ids and last published card status."""
 
     message_ids: dict[str, int] = field(default_factory=dict)
     last_statuses: dict[str, str] = field(default_factory=dict)
-    tags: dict[str, str] = field(default_factory=dict)
-    next_tag: int = 1
     close_notice_ids: dict[str, int] = field(default_factory=dict)

@@ -121,13 +121,27 @@ def _closed_notice_emoji(amount: Decimal | None) -> str:
     return "🟢" if amount > 0 else "🔴"
 
 
+# Fixed type tags, not per-trade numbers. Main card is always alpha;
+# the close-notice message is always beta.
+MAIN_CARD_TAG = "α"
+CLOSE_NOTICE_TAG = "β"
+
+
+def top_right_tag_line(tag: str) -> str:
+    """Put a short type tag on its own first line at the top-right.
+
+    Telegram HTML has no text-align, so this uses a right-to-left
+    embedding (U+202B ... U+202C) around the tag.
+    """
+    return f"‫{escape(tag)}‬"
+
+
 def render_card(
     card: TradeCardState,
     *,
     show_size: bool = False,
     show_notional: bool = False,
     display_tz: str = "Asia/Shanghai",
-    tag: str | None = None,
     closed_notice: bool = False,
 ) -> str:
     """Return Telegram HTML for one live trade card."""
@@ -137,14 +151,15 @@ def render_card(
     closed_pnl = display_realized_pnl(card)
     if closed_notice:
         emoji = _closed_notice_emoji(closed_pnl)
+        tag = CLOSE_NOTICE_TAG
     else:
         emoji = _status_emoji(card, closed_pnl)
+        tag = MAIN_CARD_TAG
     title = f"{symbol}  {escape(side)} · {escape(status)}"
-    if tag:
-        title = f"{title}  {escape(tag)}"
     if emoji:
         title = f"{emoji} {title}"
     lines = [
+        top_right_tag_line(tag),
         title,
         "",
     ]

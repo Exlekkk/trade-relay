@@ -61,21 +61,18 @@ class TradeRelayApp:
         await self._publish(change.card)
 
     async def _publish(self, card: TradeCardState) -> None:
-        tag = self.telegram.tag_for(card.key, card.status)
         html = render_card(
             card,
             show_size=self.config.show_size,
             show_notional=self.config.show_notional,
             display_tz=self.config.display_tz,
-            tag=tag,
         )
         try:
             message_id = await self.telegram.publish(card.key, html, status=card.status)
             logger.info(
-                "Updated card %s status=%s tag=%s message_id=%s",
+                "Updated card %s status=%s message_id=%s",
                 card.key,
                 card.status.value,
-                tag,
                 message_id,
             )
         except Exception:
@@ -88,15 +85,13 @@ class TradeRelayApp:
             show_size=self.config.show_size,
             show_notional=self.config.show_notional,
             display_tz=self.config.display_tz,
-            tag=tag,
             closed_notice=True,
         )
         try:
             notice_id = await self.telegram.publish_close_notice(card.key, notice_html)
             logger.info(
-                "Sent close notice %s tag=%s message_id=%s",
+                "Sent close notice %s message_id=%s",
                 card.key,
-                tag,
                 notice_id,
             )
         except Exception:

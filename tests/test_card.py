@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from trade_relay.card import display_realized_pnl, fallback_realized_pnl, format_realized_pnl, render_card
+from trade_relay.card import (
+    CLOSE_NOTICE_TAG,
+    MAIN_CARD_TAG,
+    display_realized_pnl,
+    fallback_realized_pnl,
+    format_realized_pnl,
+    render_card,
+    top_right_tag_line,
+)
 from trade_relay.models import CardStatus, TradeCardState
 
 
@@ -41,15 +49,19 @@ def _card(**overrides: object) -> TradeCardState:
     return TradeCardState(**values)
 
 
+CORNER_A = top_right_tag_line(MAIN_CARD_TAG)
+CORNER_B = top_right_tag_line(CLOSE_NOTICE_TAG)
+
+
 def render(card: TradeCardState, **kwargs: object) -> str:
-    kwargs.setdefault("tag", "#01")
     return render_card(card, **kwargs)  # type: ignore[arg-type]
 
 
 def test_new_limit_entry_card() -> None:
     text = render(_card())
     assert text == (
-        "📌 BTCUSDT  做多 · 开单  #01\n"
+        f"{CORNER_A}\n"
+        "📌 BTCUSDT  做多 · 开单\n"
         "\n"
         "挂单开仓  61696.1\n"
         "update 11-27 13:25"
@@ -66,7 +78,8 @@ def test_entry_amend_shows_previous_price() -> None:
         )
     )
     assert text == (
-        "📌 BTCUSDT  做多 · 已改价  #01\n"
+        f"{CORNER_A}\n"
+        "📌 BTCUSDT  做多 · 已改价\n"
         "\n"
         "挂单开仓  61500\n"
         "改前      61696.1\n"
@@ -84,7 +97,8 @@ def test_filled_card_shows_average_entry() -> None:
         )
     )
     assert text == (
-        "✅ BTCUSDT  做多 · 已开仓  #01\n"
+        f"{CORNER_A}\n"
+        "✅ BTCUSDT  做多 · 已开仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "update 11-27 13:40"
@@ -104,7 +118,8 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         )
     )
     assert hanging == (
-        "🎯 BTCUSDT  做多 · 已挂平仓  #01\n"
+        f"{CORNER_A}\n"
+        "🎯 BTCUSDT  做多 · 已挂平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓挂单  62367.7\n"
@@ -121,7 +136,8 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         )
     )
     assert amended == (
-        "🎯 BTCUSDT  做多 · 已改平仓  #01\n"
+        f"{CORNER_A}\n"
+        "🎯 BTCUSDT  做多 · 已改平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓挂单  62500\n"
@@ -138,7 +154,8 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         )
     )
     assert reduced == (
-        "✂️ BTCUSDT  做多 · 已减仓  #01\n"
+        f"{CORNER_A}\n"
+        "✂️ BTCUSDT  做多 · 已减仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓挂单  62367.7\n"
@@ -149,7 +166,8 @@ def test_close_working_and_amended_and_closed_labels() -> None:
 
     canceled = render(_card(status=CardStatus.CANCELED))
     assert canceled == (
-        "❌ BTCUSDT  做多 · 已撤单  #01\n"
+        f"{CORNER_A}\n"
+        "❌ BTCUSDT  做多 · 已撤单\n"
         "\n"
         "挂单开仓  61696.1\n"
         "update 11-27 13:25"
@@ -168,7 +186,8 @@ def test_closed_prefers_exchange_realized_pnl() -> None:
         )
     )
     assert text == (
-        "📈 BTCUSDT  做多 · 已平仓  #01\n"
+        f"{CORNER_A}\n"
+        "📈 BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    62367.7（限价）\n"
@@ -190,7 +209,8 @@ def test_closed_fallback_formula_when_rp_missing() -> None:
         )
     )
     assert long_loss == (
-        "📉 BTCUSDT  做多 · 已平仓  #01\n"
+        f"{CORNER_A}\n"
+        "📉 BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    61280（市价）\n"
@@ -211,7 +231,8 @@ def test_closed_fallback_formula_when_rp_missing() -> None:
         )
     )
     assert short_loss == (
-        "📉 BTCUSDT  做空 · 已平仓  #01\n"
+        f"{CORNER_A}\n"
+        "📉 BTCUSDT  做空 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    62367.7（市价）\n"
@@ -231,7 +252,8 @@ def test_closed_flat_uses_neutral_emoji() -> None:
         )
     )
     assert text == (
-        "➖ BTCUSDT  做多 · 已平仓  #01\n"
+        f"{CORNER_A}\n"
+        "➖ BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    61696.1（限价）\n"
@@ -252,7 +274,8 @@ def test_closed_omits_price_and_pnl_when_unknown() -> None:
         )
     )
     assert text == (
-        "➖ BTCUSDT  做多 · 已平仓  #01\n"
+        f"{CORNER_A}\n"
+        "➖ BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "update 11-27 13:25"
@@ -286,7 +309,7 @@ def test_close_pnl_omitted_without_enough_data() -> None:
             working_close=Decimal("62367.7"),
         )
     )
-    assert "🎯 BTCUSDT  做多 · 已挂平仓  #01" in hanging
+    assert "🎯 BTCUSDT  做多 · 已挂平仓" in hanging
     assert "平仓挂单  62367.7\n" in hanging
     assert "收益" not in hanging
 
@@ -300,7 +323,8 @@ def test_close_pnl_omitted_without_enough_data() -> None:
             close_kind="limit",
         )
     )
-    assert closed.startswith("➖ BTCUSDT  做多 · 已平仓  #01\n")
+    assert closed.startswith(f"{CORNER_A}\n")
+    assert "➖ BTCUSDT  做多 · 已平仓" in closed
     assert "平仓价    62367.7（限价）\n" in closed
     assert "收益" not in closed
     assert "涨跌" not in closed
@@ -317,7 +341,8 @@ def test_short_working_close_omits_pnl() -> None:
         )
     )
     assert hanging == (
-        "🎯 BTCUSDT  做空 · 已挂平仓  #01\n"
+        f"{CORNER_A}\n"
+        "🎯 BTCUSDT  做空 · 已挂平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓挂单  61280\n"
@@ -380,7 +405,8 @@ def test_quantity_hidden_by_default() -> None:
 
 def test_html_special_characters_in_symbol_are_escaped() -> None:
     text = render(_card(symbol="BTC<USDT>"))
-    assert text.startswith("📌 BTC&lt;USDT&gt;  做多 · 开单  #01\n")
+    assert text.startswith(f"{CORNER_A}\n")
+    assert "📌 BTC&lt;USDT&gt;  做多 · 开单" in text
     assert "<USDT>" not in text
     assert "做多" in text
 
@@ -398,7 +424,8 @@ def test_closed_notice_uses_brighter_emoji_and_same_tag() -> None:
         closed_notice=True,
     )
     assert profit == (
-        "🟢 BTCUSDT  做多 · 已平仓  #01\n"
+        f"{CORNER_B}\n"
+        "🟢 BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    62367.7（限价）\n"
@@ -417,7 +444,8 @@ def test_closed_notice_uses_brighter_emoji_and_same_tag() -> None:
         closed_notice=True,
     )
     assert loss == (
-        "🔴 BTCUSDT  做多 · 已平仓  #01\n"
+        f"{CORNER_B}\n"
+        "🔴 BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    61280（市价）\n"
@@ -435,6 +463,7 @@ def test_closed_notice_uses_brighter_emoji_and_same_tag() -> None:
         ),
         closed_notice=True,
     )
-    assert flat.startswith("⚪ BTCUSDT  做多 · 已平仓  #01\n")
+    assert flat.startswith(f"{CORNER_B}\n")
+    assert "⚪ BTCUSDT  做多 · 已平仓" in flat
     assert "收益      +0.00 USDT" in flat
 

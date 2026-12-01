@@ -15,15 +15,7 @@ class FakeSink:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, CardStatus | None]] = []
         self.notices: list[tuple[str, str]] = []
-        self._tags: dict[str, str] = {}
-        self._next_tag = 1
         self._notice_sent: set[str] = set()
-
-    def tag_for(self, key: str, status: CardStatus | None = None) -> str:
-        if key not in self._tags:
-            self._tags[key] = f"#{self._next_tag:02d}"
-            self._next_tag += 1
-        return self._tags[key]
 
     def close_notice_sent(self, key: str) -> bool:
         return key in self._notice_sent
@@ -114,12 +106,20 @@ async def _close_notice_once(tmp_path: Path) -> None:
     await app._route(CardChange(key=card.key, reason=ChangeReason.CLOSED, card=card))
     assert len(sink.calls) == 2
     assert all(call[2] == CardStatus.CLOSED for call in sink.calls)
-    assert "📈 BTCUSDT  做多 · 已平仓  #01" in sink.calls[0][1]
-    assert "收益      +67.16 USDT" in sink.calls[0][1]
+    from trade_relay.card import MAIN_CARD_TAG, CLOSE_NOTICE_TAG, top_right_tag_line
+
+    main = sink.calls[0][1]
+    notice = sink.notices[0][1]
+    assert main.startswith(top_right_tag_line(MAIN_CARD_TAG) + "\n")
+    assert "📈 BTCUSDT  做多 · 已平仓" in main
+    assert "β" not in main
+    assert "收益      +67.16 USDT" in main
     assert len(sink.notices) == 1
-    assert "🟢 BTCUSDT  做多 · 已平仓  #01" in sink.notices[0][1]
-    assert "📈" not in sink.notices[0][1]
-    assert "收益      +67.16 USDT" in sink.notices[0][1]
+    assert notice.startswith(top_right_tag_line(CLOSE_NOTICE_TAG) + "\n")
+    assert "🟢 BTCUSDT  做多 · 已平仓" in notice
+    assert "α" not in notice
+    assert "📈" not in notice
+    assert "收益      +67.16 USDT" in notice
     await app.client.aclose()
 
 
