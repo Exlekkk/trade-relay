@@ -238,3 +238,33 @@ async def _new_cycle_notice(tmp_path) -> None:
     assert second != first
     await client.aclose()
 
+
+
+def test_opened_at_persists_and_resets_on_new_cycle(tmp_path) -> None:
+    asyncio.run(_opened_at(tmp_path))
+
+
+async def _opened_at(tmp_path) -> None:
+    store: dict[str, Any] = {"next_id": 800}
+    transport = httpx.MockTransport(_handler_factory(store))
+    client = httpx.AsyncClient(transport=transport)
+    state_file = tmp_path / "state.json"
+    sink = TelegramCardSink("demo-token", "-100", state_file, client=client)
+    key = "BTCUSDT:BOTH"
+    sink.remember_opened_at(key, 200)
+    sink.remember_opened_at(key, 350)
+    await sink.publish(key, "<b>filled</b>", status=CardStatus.FILLED)
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["opened_at"][key] == 200
+    await client.aclose()
+
+    client2 = httpx.AsyncClient(transport=transport)
+    sink2 = TelegramCardSink("demo-token", "-100", state_file, client=client2)
+    assert sink2.opened_at_for(key) == 200
+    await sink2.publish(key, "<b>flat</b>", status=CardStatus.CLOSED)
+    assert sink2.opened_at_for(key) == 200
+    await sink2.publish(key, "<b>open</b>", status=CardStatus.PLANNED)
+    assert sink2.opened_at_for(key) is None
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert key not in raw.get("opened_at", {})
+    await client2.aclose()

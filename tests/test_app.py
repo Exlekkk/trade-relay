@@ -16,9 +16,19 @@ class FakeSink:
         self.calls: list[tuple[str, str, CardStatus | None]] = []
         self.notices: list[tuple[str, str]] = []
         self._notice_sent: set[str] = set()
+        self._opened_at: dict[str, int] = {}
 
     def close_notice_sent(self, key: str) -> bool:
         return key in self._notice_sent
+
+    def opened_at_for(self, key: str) -> int | None:
+        value = self._opened_at.get(key)
+        return value if value else None
+
+    def remember_opened_at(self, key: str, event_time: int) -> None:
+        if event_time <= 0 or key in self._opened_at:
+            return
+        self._opened_at[key] = event_time
 
     async def publish(self, key: str, html: str, status: CardStatus | None = None) -> int:
         self.calls.append((key, html, status))
@@ -148,3 +158,36 @@ async def _no_notice(tmp_path: Path) -> None:
     assert "收益" not in sink.calls[0][1]
     await app.client.aclose()
 
+
+
+def test_close_notice_includes_hold_time_from_persisted_open(tmp_path: Path) -> None:
+    asyncio.run(_notice_hold_time(tmp_path))
+
+
+async def _notice_hold_time(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    app.telegram = sink
+    opened = 1795757100000  # 2026-11-27 13:25 Asia/Shanghai
+    closed = opened + 84 * 60 * 1000
+    card = TradeCardState(
+        key="BTCUSDT:LONG",
+        symbol="BTCUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.CLOSED,
+        filled_entry=Decimal("61696.1"),
+        filled_close=Decimal("62367.7"),
+        close_kind="limit",
+        realized_pnl=Decimal("67.16"),
+        updated_event_time=closed,
+    )
+    sink.remember_opened_at(card.key, opened)
+    await app._route(CardChange(key=card.key, reason=ChangeReason.CLOSED, card=card))
+    main = sink.calls[0][1]
+    notice = sink.notices[0][1]
+    assert "持仓时间" not in main
+    assert "收益      +67.16 USDT" in main
+    assert "持仓时间  1小时24分" in notice
+    assert notice.index("收益      +67.16 USDT") < notice.index("持仓时间  1小时24分") < notice.index("update")
+    await app.client.aclose()

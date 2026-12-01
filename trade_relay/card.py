@@ -102,6 +102,25 @@ def format_realized_pnl(amount: Decimal) -> str:
     return f"{sign}{format(quantized, 'f')} USDT"
 
 
+def format_hold_duration(opened_ms: int, closed_ms: int) -> str | None:
+    """Format first-fill to full-close duration; None if timestamps are missing."""
+    if opened_ms <= 0 or closed_ms <= 0 or closed_ms < opened_ms:
+        return None
+    total_minutes = (closed_ms - opened_ms) // 60_000
+    if total_minutes < 1:
+        return "不足1分"
+    days, rem = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}天")
+    if hours:
+        parts.append(f"{hours}小时")
+    if minutes:
+        parts.append(f"{minutes}分")
+    return "".join(parts) or None
+
+
 def _closed_emoji(amount: Decimal | None) -> str:
     if amount is None or amount == ZERO:
         return "➖"
@@ -207,6 +226,12 @@ def render_card(
         lines.append(escape(_line("数量", format_decimal(card.quantity))))
     if show_notional and card.notional is not None:
         lines.append(escape(f"{_pad_label('名义价值')}{format_decimal(card.notional)} USDT"))
+
+    # Holding time is only on the close-notice (β), between 收益 and update.
+    if closed_notice:
+        hold = format_hold_duration(card.opened_event_time, card.updated_event_time)
+        if hold:
+            lines.append(escape(_line("持仓时间", hold)))
 
     # Drop a trailing blank line when the body has no price rows.
     if lines[-1] == "":

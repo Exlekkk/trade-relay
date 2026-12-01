@@ -64,6 +64,20 @@ class TelegramCardSink:
     def close_notice_id_for(self, key: str) -> Optional[int]:
         return self._state.close_notice_ids.get(key)
 
+    def opened_at_for(self, key: str) -> Optional[int]:
+        value = self._state.opened_at.get(key)
+        return value if isinstance(value, int) and value > 0 else None
+
+    def remember_opened_at(self, key: str, event_time: int) -> None:
+        """Persist the first entry-fill time of the current cycle."""
+        if event_time <= 0:
+            return
+        existing = self._state.opened_at.get(key)
+        if isinstance(existing, int) and existing > 0:
+            return
+        self._state.opened_at[key] = event_time
+        self._save_state()
+
     def _prepare_cycle(self, key: str, status_value: Optional[str]) -> None:
         if not _should_open_new_message(self._state.last_statuses.get(key), status_value):
             return
@@ -75,6 +89,7 @@ class TelegramCardSink:
     def _begin_new_cycle(self, key: str) -> None:
         self._state.message_ids.pop(key, None)
         self._state.close_notice_ids.pop(key, None)
+        self._state.opened_at.pop(key, None)
 
     async def publish(
         self,
@@ -197,10 +212,17 @@ class TelegramCardSink:
             for key, value in raw_notices.items():
                 if isinstance(value, int):
                     close_notice_ids[str(key)] = value
+        opened_at: dict[str, int] = {}
+        raw_opened = raw.get("opened_at") or {}
+        if isinstance(raw_opened, dict):
+            for key, value in raw_opened.items():
+                if isinstance(value, int) and value > 0:
+                    opened_at[str(key)] = value
         return LocalRelayState(
             message_ids=parsed,
             last_statuses=statuses,
             close_notice_ids=close_notice_ids,
+            opened_at=opened_at,
         )
 
     def _save_state(self) -> None:
@@ -211,6 +233,7 @@ class TelegramCardSink:
             "message_ids": self._state.message_ids,
             "last_statuses": self._state.last_statuses,
             "close_notice_ids": self._state.close_notice_ids,
+            "opened_at": self._state.opened_at,
         }
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(path)

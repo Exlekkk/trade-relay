@@ -253,6 +253,7 @@ class TradeCardState:
     close_kind: Optional[str] = None
     realized_pnl: Optional[Decimal] = None
     updated_event_time: int = 0
+    opened_event_time: int = 0
 
     def with_status(self, status: CardStatus) -> "TradeCardState":
         return replace(self, status=status)
@@ -273,3 +274,4 @@ class LocalRelayState:
     message_ids: dict[str, int] = field(default_factory=dict)
     last_statuses: dict[str, str] = field(default_factory=dict)
     close_notice_ids: dict[str, int] = field(default_factory=dict)
+    opened_at: dict[str, int] = field(default_factory=dict)

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from trade_relay.binance_watch import BinanceReadClient, UserDataWatch
@@ -61,6 +62,11 @@ class TradeRelayApp:
         await self._publish(change.card)
 
     async def _publish(self, card: TradeCardState) -> None:
+        opened = card.opened_event_time or self.telegram.opened_at_for(card.key) or 0
+        if opened and opened != card.opened_event_time:
+            card = replace(card, opened_event_time=opened)
+        if card.opened_event_time:
+            self.telegram.remember_opened_at(card.key, card.opened_event_time)
         html = render_card(
             card,
             show_size=self.config.show_size,

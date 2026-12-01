@@ -9,6 +9,7 @@ from trade_relay.card import (
     MAIN_CARD_TAG,
     display_realized_pnl,
     fallback_realized_pnl,
+    format_hold_duration,
     format_realized_pnl,
     render_card,
     top_right_tag_line,
@@ -467,3 +468,94 @@ def test_closed_notice_uses_brighter_emoji_and_same_tag() -> None:
     assert "⚪ BTCUSDT  做多 · 已平仓" in flat
     assert "收益      +0.00 USDT" in flat
 
+
+
+# 2026-11-27 14:49 Asia/Shanghai (13:25 + 1 hour 24 min)
+TS_1449 = TS_1325 + 84 * 60 * 1000
+
+
+def test_format_hold_duration() -> None:
+    assert format_hold_duration(0, TS_1325) is None
+    assert format_hold_duration(TS_1325, 0) is None
+    assert format_hold_duration(TS_1449, TS_1325) is None
+    assert format_hold_duration(TS_1325, TS_1325) == "不足1分"
+    assert format_hold_duration(TS_1325, TS_1325 + 59_999) == "不足1分"
+    assert format_hold_duration(TS_1325, TS_1325 + 24 * 60 * 1000) == "24分"
+    assert format_hold_duration(TS_1325, TS_1449) == "1小时24分"
+    assert format_hold_duration(TS_1325, TS_1325 + 60 * 60 * 1000) == "1小时"
+    assert format_hold_duration(TS_1325, TS_1325 + 26 * 60 * 60 * 1000 + 15 * 60 * 1000) == "1天2小时15分"
+    assert format_hold_duration(TS_1325, TS_1325 + 24 * 60 * 60 * 1000) == "1天"
+
+
+def test_hold_duration_only_on_close_notice() -> None:
+    card = _card(
+        status=CardStatus.CLOSED,
+        planned_entry=None,
+        filled_entry=Decimal("61696.1"),
+        filled_close=Decimal("62367.7"),
+        close_kind="limit",
+        realized_pnl=Decimal("67.16"),
+        opened_event_time=TS_1325,
+        updated_event_time=TS_1449,
+    )
+    main = render(card)
+    assert main == (
+        f"{CORNER_A}\n"
+        "📈 BTCUSDT  做多 · 已平仓\n"
+        "\n"
+        "开仓均价  61696.1\n"
+        "平仓价    62367.7（限价）\n"
+        "收益      +67.16 USDT\n"
+        "update 11-27 14:49"
+    )
+    assert "持仓时间" not in main
+
+    notice = render(card, closed_notice=True)
+    assert notice == (
+        f"{CORNER_B}\n"
+        "🟢 BTCUSDT  做多 · 已平仓\n"
+        "\n"
+        "开仓均价  61696.1\n"
+        "平仓价    62367.7（限价）\n"
+        "收益      +67.16 USDT\n"
+        "持仓时间  1小时24分\n"
+        "update 11-27 14:49"
+    )
+
+
+def test_close_notice_omits_hold_duration_without_open_time() -> None:
+    text = render(
+        _card(
+            status=CardStatus.CLOSED,
+            planned_entry=None,
+            filled_entry=Decimal("61696.1"),
+            filled_close=Decimal("62367.7"),
+            close_kind="limit",
+            realized_pnl=Decimal("67.16"),
+        ),
+        closed_notice=True,
+    )
+    assert "持仓时间" not in text
+
+
+def test_close_notice_minutes_only_under_one_hour() -> None:
+    text = render(
+        _card(
+            status=CardStatus.CLOSED,
+            planned_entry=None,
+            filled_entry=Decimal("61696.1"),
+            filled_close=Decimal("62367.7"),
+            close_kind="limit",
+            realized_pnl=Decimal("67.16"),
+            opened_event_time=TS_1325,
+            updated_event_time=TS_1325 + 24 * 60 * 1000,
+        ),
+        closed_notice=True,
+    )
+    assert "持仓时间  24分" in text
+    assert "小时" not in text.split("持仓时间", 1)[1].split("\n", 1)[0]
+
+
+def test_open_statuses_never_show_hold_duration() -> None:
+    filled = render(_card(status=CardStatus.FILLED, planned_entry=None, filled_entry=Decimal("61696.1"), opened_event_time=TS_1325))
+    assert "持仓时间" not in filled

@@ -698,3 +698,87 @@ def test_new_entry_after_close_clears_realized_pnl() -> None:
     assert changes[0].card.status == CardStatus.PLANNED
     assert changes[0].card.realized_pnl is None
 
+
+
+def test_first_entry_fill_time_is_kept_until_close() -> None:
+    book = AccountBook()
+    book.apply_snapshot([_entry("61696.1")], [])
+    planned = book.get_card("BTCUSDT:BOTH")
+    assert planned is not None
+    assert planned.opened_event_time == 0
+
+    filled = _entry("61696.1", status="FILLED")
+    filled.filled_qty = Decimal("0.01")
+    filled.average_price = Decimal("61696.1")
+    book.apply_order_update(filled, execution_type="TRADE", event_time=200)
+    opened = book.get_card("BTCUSDT:BOTH")
+    assert opened is not None
+    assert opened.status == CardStatus.FILLED
+    assert opened.opened_event_time == 200
+
+    book.apply_position(_position("0.01", "61696.1"), event_time=201)
+    assert book.get_card("BTCUSDT:BOTH").opened_event_time == 200
+
+    close = _close_limit("62367.7", status="FILLED")
+    close.filled_qty = Decimal("0.01")
+    close.average_price = Decimal("62367.7")
+    changes = book.apply_order_update(close, execution_type="TRADE", event_time=400)
+    assert changes[0].card.status == CardStatus.CLOSED
+    assert changes[0].card.opened_event_time == 200
+    assert changes[0].card.updated_event_time == 400
+
+
+def test_snapshot_of_open_position_does_not_invent_open_time() -> None:
+    book = AccountBook()
+    book.apply_snapshot([], [_position("0.01", "61696.1")], event_time=999)
+    card = book.get_card("BTCUSDT:BOTH")
+    assert card is not None
+    assert card.status == CardStatus.FILLED
+    assert card.opened_event_time == 0
+
+
+def test_snapshot_keeps_known_first_fill_time() -> None:
+    book = AccountBook()
+    filled = _entry("61696.1", status="FILLED")
+    filled.filled_qty = Decimal("0.01")
+    filled.average_price = Decimal("61696.1")
+    book.apply_order_update(filled, execution_type="TRADE", event_time=200)
+    book.apply_position(_position("0.01", "61696.1"), event_time=201)
+    book.apply_snapshot([_close_limit("62367.7")], [_position("0.01", "61696.1")], event_time=999)
+    card = book.get_card("BTCUSDT:BOTH")
+    assert card is not None
+    assert card.status == CardStatus.CLOSE_WORKING
+    assert card.opened_event_time == 200
+    assert card.updated_event_time == 999
+
+
+def test_new_cycle_resets_open_time() -> None:
+    book = AccountBook()
+    filled = _entry("61696.1", status="FILLED")
+    filled.filled_qty = Decimal("0.01")
+    filled.average_price = Decimal("61696.1")
+    book.apply_order_update(filled, execution_type="TRADE", event_time=200)
+    book.apply_position(_position("0.01", "61696.1"), event_time=201)
+    close = _close_limit("62367.7", status="FILLED")
+    close.filled_qty = Decimal("0.01")
+    close.average_price = Decimal("62367.7")
+    book.apply_order_update(close, execution_type="TRADE", event_time=400)
+    book.apply_position(_position("0", "61696.1"), event_time=401)
+    assert book.get_card("BTCUSDT:BOTH").opened_event_time == 200
+
+    changes = book.apply_order_update(_entry("61000", order_id=50), execution_type="NEW", event_time=500)
+    assert changes[0].card.status == CardStatus.PLANNED
+    assert changes[0].card.opened_event_time == 0
+
+    later = _entry("61000", order_id=50, status="FILLED")
+    later.filled_qty = Decimal("0.01")
+    later.average_price = Decimal("61000")
+    filled_again = book.apply_order_update(later, execution_type="TRADE", event_time=600)
+    assert filled_again[0].card.opened_event_time == 600
+
+
+def test_position_open_without_order_fill_uses_position_event_time() -> None:
+    book = AccountBook()
+    changes = book.apply_position(_position("0.01", "61696.1"), event_time=321)
+    assert changes[0].card.status == CardStatus.FILLED
+    assert changes[0].card.opened_event_time == 321
