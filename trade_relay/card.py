@@ -121,6 +121,39 @@ def format_hold_duration(opened_ms: int, closed_ms: int) -> str | None:
     return "".join(parts) or None
 
 
+_QUOTE_SUFFIXES = ("USDT", "USDC", "BUSD", "BFUSD", "TUSD", "USD")
+
+# Typical USD-M quantity decimals. Unknown bases are capped at 8, then trailing zeros are stripped.
+_QTY_DECIMALS = {
+    "BTC": 3,
+    "ETH": 3,
+    "BNB": 2,
+    "SOL": 2,
+    "XRP": 1,
+    "DOGE": 0,
+}
+
+
+def base_asset(symbol: str) -> str:
+    """Quote-suffixed USD-M symbol -> base asset (BTCUSDT -> BTC)."""
+    raw = (symbol or "").upper()
+    for quote in _QUOTE_SUFFIXES:
+        if raw.endswith(quote) and len(raw) > len(quote):
+            return raw[: -len(quote)]
+    return raw
+
+
+def format_open_qty(quantity: Decimal | None, symbol: str) -> str | None:
+    """Format coin quantity with a base-asset unit; None if quantity is missing."""
+    if quantity is None:
+        return None
+    base = base_asset(symbol)
+    decimals = _QTY_DECIMALS.get(base)
+    quantum = Decimal("1e-8") if decimals is None else Decimal("1").scaleb(-decimals)
+    value = quantity.quantize(quantum, rounding=ROUND_HALF_UP)
+    return f"{format_decimal(value)} {base}"
+
+
 def _closed_emoji(amount: Decimal | None) -> str:
     if amount is None or amount == ZERO:
         return "➖"
@@ -145,14 +178,15 @@ def _closed_notice_emoji(amount: Decimal | None) -> str:
 MAIN_CARD_TAG = "α"
 CLOSE_NOTICE_TAG = "β"
 
+# Telegram HTML has no text-align, and padding out to the bubble edge
+# wraps the tag onto the next line (left-aligned) on typical phones.
+# Three ideographic spaces keep a clear gap from the title without wrapping.
+TAG_GAP = "　" * 3
 
-def top_right_tag_line(tag: str) -> str:
-    """Put a short type tag on its own first line at the top-right.
 
-    Telegram HTML has no text-align, so this uses a right-to-left
-    embedding (U+202B ... U+202C) around the tag.
-    """
-    return f"‫{escape(tag)}‬"
+def title_with_tag(title: str, tag: str) -> str:
+    """Put the type tag on the same line as the title, after a moderate gap."""
+    return f"{title}{TAG_GAP}{escape(tag)}"
 
 
 def render_card(
@@ -178,8 +212,7 @@ def render_card(
     if emoji:
         title = f"{emoji} {title}"
     lines = [
-        top_right_tag_line(tag),
-        title,
+        title_with_tag(title, tag),
         "",
     ]
 
@@ -215,6 +248,11 @@ def render_card(
         kind = CLOSE_KIND_LABELS.get(card.close_kind or "", "")
         value = f"{price}（{kind}）" if kind else price
         lines.append(escape(_line("平仓价", value)))
+
+    # After price lines, before 收益 / 持仓时间 / update. Coin qty, not USDT notional.
+    qty_text = format_open_qty(card.quantity, card.symbol)
+    if qty_text:
+        lines.append(escape(_line("开仓量", qty_text)))
 
     if card.status == CardStatus.CLOSED and closed_pnl is not None:
         lines.append(escape(_line("收益", format_realized_pnl(closed_pnl))))
