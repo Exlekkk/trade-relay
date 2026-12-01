@@ -99,6 +99,7 @@ def _closed_card() -> TradeCardState:
         filled_close=Decimal("62367.7"),
         close_kind="limit",
         realized_pnl=Decimal("67.16"),
+        quantity=Decimal("0.01"),
         updated_event_time=1795757100000,
     )
 
@@ -116,19 +117,30 @@ async def _close_notice_once(tmp_path: Path) -> None:
     await app._route(CardChange(key=card.key, reason=ChangeReason.CLOSED, card=card))
     assert len(sink.calls) == 2
     assert all(call[2] == CardStatus.CLOSED for call in sink.calls)
-    from trade_relay.card import MAIN_CARD_TAG, CLOSE_NOTICE_TAG, top_right_tag_line
+    from trade_relay.card import (
+        CLOSE_NOTICE_TAG,
+        MAIN_CARD_TAG,
+        TAG_GAP,
+        title_with_tag,
+    )
 
     main = sink.calls[0][1]
     notice = sink.notices[0][1]
-    assert main.startswith(top_right_tag_line(MAIN_CARD_TAG) + "\n")
-    assert "📈 BTCUSDT  做多 · 已平仓" in main
+    main_first = main.split("\n", 1)[0]
+    notice_first = notice.split("\n", 1)[0]
+    assert main_first == title_with_tag("📈 BTCUSDT  做多 · 已平仓", MAIN_CARD_TAG)
+    assert main_first.endswith(TAG_GAP + MAIN_CARD_TAG)
     assert "β" not in main
+    assert "开仓量    0.01 BTC" in main
     assert "收益      +67.16 USDT" in main
+    assert "持仓时间" not in main
+    assert main.index("开仓量    0.01 BTC") < main.index("收益      +67.16 USDT")
     assert len(sink.notices) == 1
-    assert notice.startswith(top_right_tag_line(CLOSE_NOTICE_TAG) + "\n")
-    assert "🟢 BTCUSDT  做多 · 已平仓" in notice
+    assert notice_first == title_with_tag("🟢 BTCUSDT  做多 · 已平仓", CLOSE_NOTICE_TAG)
+    assert notice_first.endswith(TAG_GAP + CLOSE_NOTICE_TAG)
     assert "α" not in notice
     assert "📈" not in notice
+    assert "开仓量    0.01 BTC" in notice
     assert "收益      +67.16 USDT" in notice
     await app.client.aclose()
 
@@ -180,6 +192,7 @@ async def _notice_hold_time(tmp_path: Path) -> None:
         filled_close=Decimal("62367.7"),
         close_kind="limit",
         realized_pnl=Decimal("67.16"),
+        quantity=Decimal("0.01"),
         updated_event_time=closed,
     )
     sink.remember_opened_at(card.key, opened)
@@ -187,7 +200,10 @@ async def _notice_hold_time(tmp_path: Path) -> None:
     main = sink.calls[0][1]
     notice = sink.notices[0][1]
     assert "持仓时间" not in main
+    assert "开仓量    0.01 BTC" in main
     assert "收益      +67.16 USDT" in main
+    assert main.index("开仓量    0.01 BTC") < main.index("收益      +67.16 USDT")
+    assert "开仓量    0.01 BTC" in notice
     assert "持仓时间  1小时24分" in notice
-    assert notice.index("收益      +67.16 USDT") < notice.index("持仓时间  1小时24分") < notice.index("update")
+    assert notice.index("开仓量    0.01 BTC") < notice.index("收益      +67.16 USDT") < notice.index("持仓时间  1小时24分") < notice.index("update")
     await app.client.aclose()
