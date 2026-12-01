@@ -46,7 +46,7 @@ def test_new_limit_entry_card() -> None:
         "📌 BTCUSDT  做多 · 开单\n"
         "\n"
         "挂单开仓  61696.1\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
 
 
@@ -64,7 +64,7 @@ def test_entry_amend_shows_previous_price() -> None:
         "\n"
         "挂单开仓  61500\n"
         "改前      61696.1\n"
-        "更新 11-27 13:28"
+        "update 11-27 13:28"
     )
 
 
@@ -81,7 +81,7 @@ def test_filled_card_shows_average_entry() -> None:
         "✅ BTCUSDT  做多 · 已开仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "更新 11-27 13:40"
+        "update 11-27 13:40"
     )
     assert "（成交均价）" not in text
     assert "挂单开仓" not in text
@@ -101,8 +101,8 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         "🎯 BTCUSDT  做多 · 已挂平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "平仓挂单  62367.7  涨跌 +1.09%\n"
-        "更新 11-27 13:25"
+        "平仓挂单  62367.7\n"
+        "update 11-27 13:25"
     )
 
     amended = render_card(
@@ -118,15 +118,26 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         "🎯 BTCUSDT  做多 · 已改平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "平仓挂单  62500  涨跌 +1.30%\n"
+        "平仓挂单  62500\n"
         "改前      62367.7\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
 
     reduced = render_card(
-        _card(status=CardStatus.REDUCED, planned_entry=None, filled_entry=Decimal("61696.1"))
+        _card(
+            status=CardStatus.REDUCED,
+            planned_entry=None,
+            filled_entry=Decimal("61696.1"),
+            working_close=Decimal("62367.7"),
+        )
     )
-    assert reduced.startswith("✂️ BTCUSDT  做多 · 已减仓\n")
+    assert reduced == (
+        "✂️ BTCUSDT  做多 · 已减仓\n"
+        "\n"
+        "开仓均价  61696.1\n"
+        "平仓挂单  62367.7\n"
+        "update 11-27 13:25"
+    )
     assert "涨跌" not in reduced
 
     canceled = render_card(_card(status=CardStatus.CANCELED))
@@ -134,7 +145,7 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         "❌ BTCUSDT  做多 · 已撤单\n"
         "\n"
         "挂单开仓  61696.1\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
 
 
@@ -153,7 +164,7 @@ def test_limit_and_market_close_price_lines() -> None:
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    62367.7（限价）  涨跌 +1.09%\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
 
     market_text = render_card(
@@ -170,7 +181,7 @@ def test_limit_and_market_close_price_lines() -> None:
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    61280（市价）  涨跌 -0.67%\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
     assert "收益率" not in market_text
     assert "ROE" not in market_text
@@ -191,7 +202,7 @@ def test_closed_flat_uses_neutral_emoji() -> None:
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    61696.1（限价）  涨跌 +0.00%\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
 
 
@@ -209,10 +220,23 @@ def test_closed_omits_price_and_change_when_unknown() -> None:
         "➖ BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
     assert "平仓价" not in text
     assert "涨跌" not in text
+
+
+def test_working_close_omits_unrealized_change() -> None:
+    hanging = render_card(
+        _card(
+            status=CardStatus.CLOSE_WORKING,
+            planned_entry=None,
+            filled_entry=Decimal("61696.1"),
+            working_close=Decimal("62367.7"),
+        )
+    )
+    assert "平仓挂单  62367.7\n" in hanging
+    assert "涨跌" not in hanging
 
 
 def test_close_change_omitted_without_entry() -> None:
@@ -256,8 +280,8 @@ def test_short_close_inverts_price_change() -> None:
         "🎯 BTCUSDT  做空 · 已挂平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "平仓挂单  61280  涨跌 +0.67%\n"
-        "更新 11-27 13:25"
+        "平仓挂单  61280\n"
+        "update 11-27 13:25"
     )
 
     closed = render_card(
@@ -275,7 +299,7 @@ def test_short_close_inverts_price_change() -> None:
         "\n"
         "开仓均价  61696.1\n"
         "平仓价    62367.7（市价）  涨跌 -1.09%\n"
-        "更新 11-27 13:25"
+        "update 11-27 13:25"
     )
 
 

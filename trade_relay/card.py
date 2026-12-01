@@ -121,9 +121,7 @@ def render_card(
     status = STATUS_LABELS.get(card.status, card.status.value)
     symbol = escape(card.symbol)
     close_pct = None
-    if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
-        close_pct = price_change_pct(card.side, card.filled_entry, card.working_close)
-    elif card.status == CardStatus.CLOSED:
+    if card.status == CardStatus.CLOSED:
         close_pct = price_change_pct(card.side, card.filled_entry, card.filled_close)
     emoji = _status_emoji(card, close_pct)
     title = f"{symbol}  {escape(side)} · {escape(status)}"
@@ -157,7 +155,7 @@ def render_card(
     if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
         if card.working_close is not None:
             price = format_decimal(card.working_close)
-            lines.append(escape(_line("平仓挂单", _with_change(price, close_pct))))
+            lines.append(escape(_line("平仓挂单", price)))
         if card.status == CardStatus.CLOSE_AMENDED and card.previous_close is not None:
             lines.append(escape(_line("改前", format_decimal(card.previous_close))))
 
@@ -178,5 +176,5 @@ def render_card(
     # Drop a trailing blank line when the body has no price rows.
     if lines[-1] == "":
         lines.pop()
-    lines.append(escape(f"更新 {_when(card, display_tz)}"))
+    lines.append(escape(f"update {_when(card, display_tz)}"))
     return "\n".join(lines)
