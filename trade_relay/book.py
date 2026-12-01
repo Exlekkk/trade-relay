@@ -58,6 +58,7 @@ class AccountBook:
         self._cards: dict[str, TradeCardState] = {}
         self._entry_fills: dict[str, WorkingOrder] = {}
         self._close_fills: dict[str, WorkingOrder] = {}
+        self._realized_pnl: dict[str, Decimal] = {}
         self._last_event_time: int = 0
 
     def known_keys(self) -> list[str]:
@@ -76,6 +77,7 @@ class AccountBook:
         self.positions = {}
         self._entry_fills = {}
         self._close_fills = {}
+        self._realized_pnl = {}
         for pos in positions:
             if pos.amount != 0:
                 self.positions[(pos.symbol, pos.position_side)] = pos
@@ -104,6 +106,7 @@ class AccountBook:
         terminal = order.status in TERMINAL_ORDER_STATUSES
         if self._is_reducing_fill(order, execution_type):
             self._close_fills[key] = order
+            self._accumulate_realized(key, order)
         elif (execution_type.upper() == "TRADE" or order.filled_qty > ZERO) and order.is_entry():
             # Remember the fill so the card can show "filled" before ACCOUNT_UPDATE.
             self._entry_fills[key] = order
@@ -151,6 +154,7 @@ class AccountBook:
             and prev_card.status in {CardStatus.CLOSED, CardStatus.CANCELED}
         ):
             self._close_fills.pop(key, None)
+            self._realized_pnl.pop(key, None)
             if key not in self._entry_fills:
                 self._entry_fills.pop(key, None)
         if position.amount == 0:
@@ -182,6 +186,12 @@ class AccountBook:
         ):
             self._close_fills.pop(key, None)
             self._entry_fills.pop(key, None)
+            self._realized_pnl.pop(key, None)
+
+    def _accumulate_realized(self, key: str, order: WorkingOrder) -> None:
+        if order.realized_pnl is None:
+            return
+        self._realized_pnl[key] = self._realized_pnl.get(key, ZERO) + order.realized_pnl
 
     def _is_reducing_fill(self, order: WorkingOrder, execution_type: str) -> bool:
         exec_type = (execution_type or order.execution_type or "").upper()
@@ -389,6 +399,13 @@ class AccountBook:
             filled_close = previous.filled_close
             close_kind = previous.close_kind
 
+        if key in self._realized_pnl:
+            realized_pnl = self._realized_pnl[key]
+        elif previous is not None and previous.realized_pnl is not None:
+            realized_pnl = previous.realized_pnl
+        else:
+            realized_pnl = None
+
         pending_fill = fill is not None and (fill.average_price > ZERO or fill.filled_qty > ZERO)
         pending_full_close = False
         if close_fill is not None:
@@ -438,6 +455,7 @@ class AccountBook:
             previous_close=previous_close if status == CardStatus.CLOSE_AMENDED else None,
             filled_close=filled_close if status == CardStatus.CLOSED else None,
             close_kind=close_kind if status == CardStatus.CLOSED else None,
+            realized_pnl=realized_pnl if status == CardStatus.CLOSED else None,
             updated_event_time=event_time or (previous.updated_event_time if previous else 0),
         )
 

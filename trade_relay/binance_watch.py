@@ -32,7 +32,7 @@ import httpx
 import websockets
 
 from trade_relay.book import AccountBook, CardChange
-from trade_relay.models import ZERO, Position, WorkingOrder, d
+from trade_relay.models import ZERO, Position, WorkingOrder, d, optional_d
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,9 @@ WS_MAX_AGE_SECONDS = 12 * 60 * 60
 # Documented ORDER_TRADE_UPDATE ``o`` fields used here (not an exhaustive map):
 # s symbol, c clientOrderId, S side, o type, q origQty, p price, ap avgPrice,
 # sp stopPrice, x executionType, X orderStatus, i orderId, l lastFilledQty,
-# z cumFilledQty, L lastFilledPrice, R reduceOnly, ps positionSide, cp closePosition.
+# z cumFilledQty, L lastFilledPrice, rp realizedProfit, R reduceOnly, ps positionSide,
+# cp closePosition. ``rp`` is per-trade realized profit (includes commission) and is
+# accumulated on reducing fills for the closed-card USDT figure.
 #
 # Documented ACCOUNT_UPDATE ``a.P[]`` fields used here:
 # s symbol, pa positionAmt, ep entryPrice, up unrealizedPnl, ps positionSide.
@@ -253,6 +255,7 @@ def parse_order_trade_update(payload: dict[str, Any]) -> Optional[tuple[WorkingO
         is_algo=False,
         execution_type=str(o.get("x", "")),
         last_fill_price=d(o.get("L")),
+        realized_pnl=optional_d(o.get("rp")) if "rp" in o else None,
     )
     event_time = int(payload.get("E") or payload.get("T") or 0)
     return order, str(o.get("x", "")), event_time

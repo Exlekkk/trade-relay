@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from trade_relay.card import format_price_change, price_change_pct, render_card
+from trade_relay.card import display_realized_pnl, fallback_realized_pnl, format_realized_pnl, render_card
 from trade_relay.models import CardStatus, TradeCardState
 
 
@@ -34,6 +34,7 @@ def _card(**overrides: object) -> TradeCardState:
         previous_close=None,
         filled_close=None,
         close_kind=None,
+        realized_pnl=None,
         updated_event_time=TS_1325,
     )
     values.update(overrides)
@@ -139,6 +140,7 @@ def test_close_working_and_amended_and_closed_labels() -> None:
         "update 11-27 13:25"
     )
     assert "涨跌" not in reduced
+    assert "收益" not in reduced
 
     canceled = render_card(_card(status=CardStatus.CANCELED))
     assert canceled == (
@@ -149,25 +151,31 @@ def test_close_working_and_amended_and_closed_labels() -> None:
     )
 
 
-def test_limit_and_market_close_price_lines() -> None:
-    limit_text = render_card(
+def test_closed_prefers_exchange_realized_pnl() -> None:
+    text = render_card(
         _card(
             status=CardStatus.CLOSED,
             planned_entry=None,
             filled_entry=Decimal("61696.1"),
             filled_close=Decimal("62367.7"),
             close_kind="limit",
+            realized_pnl=Decimal("67.16"),
         )
     )
-    assert limit_text == (
+    assert text == (
         "📈 BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "平仓价    62367.7（限价）  涨跌 +1.09%\n"
+        "平仓价    62367.7（限价）\n"
+        "收益      +67.16 USDT\n"
         "update 11-27 13:25"
     )
+    assert "涨跌" not in text
+    assert "数量" not in text
 
-    market_text = render_card(
+
+def test_closed_fallback_formula_when_rp_missing() -> None:
+    long_loss = render_card(
         _card(
             status=CardStatus.CLOSED,
             planned_entry=None,
@@ -176,15 +184,35 @@ def test_limit_and_market_close_price_lines() -> None:
             close_kind="market",
         )
     )
-    assert market_text == (
+    assert long_loss == (
         "📉 BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "平仓价    61280（市价）  涨跌 -0.67%\n"
+        "平仓价    61280（市价）\n"
+        "收益      -4.16 USDT\n"
         "update 11-27 13:25"
     )
-    assert "收益率" not in market_text
-    assert "ROE" not in market_text
+    assert "涨跌" not in long_loss
+    assert "数量" not in long_loss
+
+    short_loss = render_card(
+        _card(
+            side="SHORT",
+            status=CardStatus.CLOSED,
+            planned_entry=None,
+            filled_entry=Decimal("61696.1"),
+            filled_close=Decimal("62367.7"),
+            close_kind="market",
+        )
+    )
+    assert short_loss == (
+        "📉 BTCUSDT  做空 · 已平仓\n"
+        "\n"
+        "开仓均价  61696.1\n"
+        "平仓价    62367.7（市价）\n"
+        "收益      -6.72 USDT\n"
+        "update 11-27 13:25"
+    )
 
 
 def test_closed_flat_uses_neutral_emoji() -> None:
@@ -201,17 +229,19 @@ def test_closed_flat_uses_neutral_emoji() -> None:
         "➖ BTCUSDT  做多 · 已平仓\n"
         "\n"
         "开仓均价  61696.1\n"
-        "平仓价    61696.1（限价）  涨跌 +0.00%\n"
+        "平仓价    61696.1（限价）\n"
+        "收益      +0.00 USDT\n"
         "update 11-27 13:25"
     )
 
 
-def test_closed_omits_price_and_change_when_unknown() -> None:
+def test_closed_omits_price_and_pnl_when_unknown() -> None:
     text = render_card(
         _card(
             status=CardStatus.CLOSED,
             planned_entry=None,
             filled_entry=Decimal("61696.1"),
+            quantity=None,
             filled_close=None,
             close_kind=None,
         )
@@ -223,23 +253,26 @@ def test_closed_omits_price_and_change_when_unknown() -> None:
         "update 11-27 13:25"
     )
     assert "平仓价" not in text
+    assert "收益" not in text
     assert "涨跌" not in text
 
 
-def test_working_close_omits_unrealized_change() -> None:
+def test_working_close_omits_unrealized_pnl() -> None:
     hanging = render_card(
         _card(
             status=CardStatus.CLOSE_WORKING,
             planned_entry=None,
             filled_entry=Decimal("61696.1"),
             working_close=Decimal("62367.7"),
+            realized_pnl=Decimal("67.16"),
         )
     )
     assert "平仓挂单  62367.7\n" in hanging
     assert "涨跌" not in hanging
+    assert "收益" not in hanging
 
 
-def test_close_change_omitted_without_entry() -> None:
+def test_close_pnl_omitted_without_enough_data() -> None:
     hanging = render_card(
         _card(
             status=CardStatus.CLOSE_WORKING,
@@ -250,23 +283,25 @@ def test_close_change_omitted_without_entry() -> None:
     )
     assert "🎯 BTCUSDT  做多 · 已挂平仓" in hanging
     assert "平仓挂单  62367.7\n" in hanging
-    assert "涨跌" not in hanging
+    assert "收益" not in hanging
 
     closed = render_card(
         _card(
             status=CardStatus.CLOSED,
             planned_entry=None,
             filled_entry=None,
+            quantity=None,
             filled_close=Decimal("62367.7"),
             close_kind="limit",
         )
     )
     assert closed.startswith("➖ BTCUSDT  做多 · 已平仓\n")
     assert "平仓价    62367.7（限价）\n" in closed
+    assert "收益" not in closed
     assert "涨跌" not in closed
 
 
-def test_short_close_inverts_price_change() -> None:
+def test_short_working_close_omits_pnl() -> None:
     hanging = render_card(
         _card(
             side="SHORT",
@@ -283,36 +318,34 @@ def test_short_close_inverts_price_change() -> None:
         "平仓挂单  61280\n"
         "update 11-27 13:25"
     )
-
-    closed = render_card(
-        _card(
-            side="SHORT",
-            status=CardStatus.CLOSED,
-            planned_entry=None,
-            filled_entry=Decimal("61696.1"),
-            filled_close=Decimal("62367.7"),
-            close_kind="market",
-        )
-    )
-    assert closed == (
-        "📉 BTCUSDT  做空 · 已平仓\n"
-        "\n"
-        "开仓均价  61696.1\n"
-        "平仓价    62367.7（市价）  涨跌 -1.09%\n"
-        "update 11-27 13:25"
-    )
+    assert "收益" not in hanging
 
 
-def test_price_change_pct_helpers() -> None:
+def test_realized_pnl_helpers() -> None:
     entry = Decimal("61696.1")
-    assert price_change_pct("LONG", entry, Decimal("62367.7")) == Decimal("1.09")
-    assert price_change_pct("SHORT", entry, Decimal("61280")) == Decimal("0.67")
-    assert price_change_pct("LONG", entry, None) is None
-    assert price_change_pct("LONG", None, Decimal("62367.7")) is None
-    assert price_change_pct("LONG", Decimal("0"), Decimal("62367.7")) is None
-    assert format_price_change(Decimal("1.09")) == "涨跌 +1.09%"
-    assert format_price_change(Decimal("-0.67")) == "涨跌 -0.67%"
-    assert format_price_change(Decimal("0.00")) == "涨跌 +0.00%"
+    qty = Decimal("0.01")
+    assert fallback_realized_pnl("LONG", entry, Decimal("62367.7"), qty) == Decimal("6.716")
+    assert fallback_realized_pnl("SHORT", entry, Decimal("62367.7"), qty) == Decimal("-6.716")
+    assert fallback_realized_pnl("LONG", entry, Decimal("61280"), None) is None
+    assert fallback_realized_pnl("LONG", None, Decimal("62367.7"), qty) is None
+    assert format_realized_pnl(Decimal("67.16")) == "+67.16 USDT"
+    assert format_realized_pnl(Decimal("-4.161")) == "-4.16 USDT"
+    assert format_realized_pnl(Decimal("0")) == "+0.00 USDT"
+    prefer = _card(
+        status=CardStatus.CLOSED,
+        planned_entry=None,
+        filled_entry=entry,
+        filled_close=Decimal("62367.7"),
+        realized_pnl=Decimal("67.16"),
+    )
+    assert display_realized_pnl(prefer) == Decimal("67.16")
+    working = _card(
+        status=CardStatus.CLOSE_WORKING,
+        filled_entry=entry,
+        working_close=Decimal("62367.7"),
+        realized_pnl=Decimal("67.16"),
+    )
+    assert display_realized_pnl(working) is None
 
 
 def test_no_stop_line_when_none_and_no_placeholder_dashes() -> None:
@@ -328,6 +361,7 @@ def test_stop_loss_shown_only_when_present() -> None:
     assert "止损      89200" in text
     assert "止盈" not in text
     assert "涨跌" not in text
+    assert "收益" not in text
 
 
 def test_quantity_hidden_by_default() -> None:

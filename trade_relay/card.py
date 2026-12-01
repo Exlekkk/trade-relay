@@ -42,8 +42,7 @@ CLOSE_KIND_LABELS = {
     "market": "市价",
 }
 
-_PCT_QUANTUM = Decimal("0.01")
-_HUNDRED = Decimal("100")
+_USDT_QUANTUM = Decimal("0.01")
 
 
 def _tz(name: str) -> ZoneInfo:
@@ -74,39 +73,45 @@ def _line(label: str, value: str) -> str:
     return f"{_pad_label(label)}{value}"
 
 
-def price_change_pct(side: str, entry: Decimal | None, price: Decimal | None) -> Decimal | None:
-    """Return signed percent change vs entry (not ROE). None if either price is missing."""
-    if entry is None or price is None or entry == ZERO:
+def fallback_realized_pnl(
+    side: str,
+    entry: Decimal | None,
+    close: Decimal | None,
+    quantity: Decimal | None,
+) -> Decimal | None:
+    """USD-M linear PnL when the stream did not provide realized profit."""
+    if entry is None or close is None or quantity is None or quantity == ZERO:
         return None
     if side in {"SHORT", "SELL"}:
-        change = (entry - price) / entry
-    else:
-        change = (price - entry) / entry
-    return (change * _HUNDRED).quantize(_PCT_QUANTUM, rounding=ROUND_HALF_UP)
+        return (entry - close) * quantity
+    return (close - entry) * quantity
 
 
-def format_price_change(pct: Decimal) -> str:
-    """Label a price move as 涨跌, never as 收益率/ROE."""
-    sign = "+" if pct >= 0 else ""
-    return f"涨跌 {sign}{format(pct, 'f')}%"
+def display_realized_pnl(card: TradeCardState) -> Decimal | None:
+    """Closed-card USDT PnL: prefer accumulated exchange ``rp``, else the formula."""
+    if card.status != CardStatus.CLOSED:
+        return None
+    if card.realized_pnl is not None:
+        return card.realized_pnl
+    return fallback_realized_pnl(card.side, card.filled_entry, card.filled_close, card.quantity)
 
 
-def _closed_emoji(pct: Decimal | None) -> str:
-    if pct is None or pct == ZERO:
+def format_realized_pnl(amount: Decimal) -> str:
+    quantized = amount.quantize(_USDT_QUANTUM, rounding=ROUND_HALF_UP)
+    sign = "+" if quantized >= 0 else ""
+    return f"{sign}{format(quantized, 'f')} USDT"
+
+
+def _closed_emoji(amount: Decimal | None) -> str:
+    if amount is None or amount == ZERO:
         return "➖"
-    return "📈" if pct > 0 else "📉"
+    return "📈" if amount > 0 else "📉"
 
 
-def _status_emoji(card: TradeCardState, closed_pct: Decimal | None) -> str:
+def _status_emoji(card: TradeCardState, closed_pnl: Decimal | None) -> str:
     if card.status == CardStatus.CLOSED:
-        return _closed_emoji(closed_pct)
+        return _closed_emoji(closed_pnl)
     return STATUS_EMOJI.get(card.status, "")
-
-
-def _with_change(value: str, pct: Decimal | None) -> str:
-    if pct is None:
-        return value
-    return f"{value}  {format_price_change(pct)}"
 
 
 def render_card(
@@ -120,10 +125,8 @@ def render_card(
     side = SIDE_LABELS.get(card.side, card.side)
     status = STATUS_LABELS.get(card.status, card.status.value)
     symbol = escape(card.symbol)
-    close_pct = None
-    if card.status == CardStatus.CLOSED:
-        close_pct = price_change_pct(card.side, card.filled_entry, card.filled_close)
-    emoji = _status_emoji(card, close_pct)
+    closed_pnl = display_realized_pnl(card)
+    emoji = _status_emoji(card, closed_pnl)
     title = f"{symbol}  {escape(side)} · {escape(status)}"
     if emoji:
         title = f"{emoji} {title}"
@@ -163,7 +166,10 @@ def render_card(
         price = format_decimal(card.filled_close)
         kind = CLOSE_KIND_LABELS.get(card.close_kind or "", "")
         value = f"{price}（{kind}）" if kind else price
-        lines.append(escape(_line("平仓价", _with_change(value, close_pct))))
+        lines.append(escape(_line("平仓价", value)))
+
+    if card.status == CardStatus.CLOSED and closed_pnl is not None:
+        lines.append(escape(_line("收益", format_realized_pnl(closed_pnl))))
 
     if card.stop_loss is not None:
         lines.append(escape(_line("止损", format_decimal(card.stop_loss))))

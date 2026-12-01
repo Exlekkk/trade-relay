@@ -78,6 +78,13 @@ def d(value: object | None) -> Decimal:
     return Decimal(str(value))
 
 
+def optional_d(value: object | None) -> Optional[Decimal]:
+    """Like ``d``, but ``None``/empty stays missing instead of becoming 0."""
+    if value is None or value == "":
+        return None
+    return Decimal(str(value))
+
+
 def format_decimal(value: Decimal | None) -> str:
     if value is None:
         return "—"
@@ -130,6 +137,7 @@ class WorkingOrder:
     is_algo: bool = False
     execution_type: str = ""
     last_fill_price: Decimal = ZERO
+    realized_pnl: Optional[Decimal] = None
 
     @property
     def display_price(self) -> Decimal:
@@ -243,6 +251,7 @@ class TradeCardState:
     previous_close: Optional[Decimal] = None
     filled_close: Optional[Decimal] = None
     close_kind: Optional[str] = None
+    realized_pnl: Optional[Decimal] = None
     updated_event_time: int = 0
 
     def with_status(self, status: CardStatus) -> "TradeCardState":

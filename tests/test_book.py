@@ -455,6 +455,7 @@ ORDER_TRADE_CLOSE_LIMIT_FILL = {
         "z": "0.001",
         "L": "68500",
         "R": True,
+        "rp": "1.65",
     },
 }
 
@@ -481,6 +482,7 @@ ORDER_TRADE_MARKET_CLOSE = {
         "R": True,
         "ps": "BOTH",
         "cp": True,
+        "rp": "-0.72",
     },
 }
 
@@ -550,6 +552,7 @@ def test_apply_official_reduce_only_limit_and_fills() -> None:
     assert filled[0].card.status == CardStatus.CLOSED
     assert filled[0].card.filled_close == Decimal("68500")
     assert filled[0].card.close_kind == "limit"
+    assert filled[0].card.realized_pnl == Decimal("1.65")
 
 
 def test_apply_official_market_close() -> None:
@@ -561,10 +564,12 @@ def test_apply_official_market_close() -> None:
     assert closed[0].card.status == CardStatus.CLOSED
     assert closed[0].card.filled_close == Decimal("66100")
     assert closed[0].card.close_kind == "market"
+    assert closed[0].card.realized_pnl == Decimal("-0.72")
     flat = apply_user_event(book, ACCOUNT_UPDATE_FLAT)
     assert flat[0].card.status == CardStatus.CLOSED
     assert flat[0].card.filled_close == Decimal("66100")
     assert flat[0].card.close_kind == "market"
+    assert flat[0].card.realized_pnl == Decimal("-0.72")
 
 
 def test_close_position_limit_is_close_exit_not_entry_or_sl() -> None:
@@ -639,3 +644,57 @@ def test_new_entry_after_close_starts_fresh_card() -> None:
     assert card.filled_close is None
     assert card.working_close is None
     assert card.close_kind is None
+
+
+def test_reducing_fills_accumulate_realized_pnl() -> None:
+    book = AccountBook()
+    book.apply_snapshot([], [_position("0.02", "61696.1")])
+    first = _close_limit("62367.7", order_id=40)
+    first.filled_qty = Decimal("0.01")
+    first.average_price = Decimal("62367.7")
+    first.status = "PARTIALLY_FILLED"
+    first.realized_pnl = Decimal("1.10")
+    reduced = book.apply_order_update(first, execution_type="TRADE")
+    assert reduced[0].card.status in {CardStatus.REDUCED, CardStatus.CLOSE_WORKING}
+    assert reduced[0].card.realized_pnl is None
+
+    second = _close_limit("62367.7", order_id=41)
+    second.filled_qty = Decimal("0.01")
+    second.average_price = Decimal("62367.7")
+    second.status = "FILLED"
+    second.close_position = True
+    second.realized_pnl = Decimal("0.55")
+    closed = book.apply_order_update(second, execution_type="TRADE")
+    assert closed[0].card.status == CardStatus.CLOSED
+    assert closed[0].card.realized_pnl == Decimal("1.65")
+
+
+def test_new_entry_after_close_clears_realized_pnl() -> None:
+    book = AccountBook()
+    book.apply_snapshot([], [_position("0.01", "61696.1")])
+    market = WorkingOrder(
+        order_id=30,
+        symbol="BTCUSDT",
+        side="SELL",
+        position_side="BOTH",
+        order_type="MARKET",
+        price=Decimal("0"),
+        quantity=Decimal("0.01"),
+        filled_qty=Decimal("0.01"),
+        average_price=Decimal("61280"),
+        reduce_only=True,
+        close_position=True,
+        status="FILLED",
+        last_fill_price=Decimal("61280"),
+        realized_pnl=Decimal("-4.16"),
+    )
+    book.apply_order_update(market, execution_type="TRADE")
+    book.apply_position(_position("0", "61696.1"))
+    closed = book.get_card("BTCUSDT:BOTH")
+    assert closed is not None
+    assert closed.realized_pnl == Decimal("-4.16")
+
+    changes = book.apply_order_update(_entry("61000", order_id=50), execution_type="NEW")
+    assert changes[0].card.status == CardStatus.PLANNED
+    assert changes[0].card.realized_pnl is None
+
