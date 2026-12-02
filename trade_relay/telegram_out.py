@@ -7,9 +7,12 @@ import logging
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import asyncio
+
 import httpx
 
 from trade_relay.models import CardStatus, LocalRelayState
+from trade_relay.telegram_commands import extract_control_command
 
 logger = logging.getLogger(__name__)
 
@@ -37,10 +40,12 @@ class TelegramCardSink:
         chat_id: str,
         state_file: Path,
         *,
+        control_user_id: str = "",
         client: Optional[httpx.AsyncClient] = None,
     ) -> None:
         self._token = token
         self._chat_id = chat_id
+        self._control_user_id = control_user_id
         self._state_file = state_file
         self._client = client
         self._owns_client = client is None
@@ -77,6 +82,82 @@ class TelegramCardSink:
             return
         self._state.opened_at[key] = event_time
         self._save_state()
+
+    def is_paused(self) -> bool:
+        return bool(self._state.paused)
+
+    def set_paused(self, paused: bool) -> bool:
+        """Set the paused flag. Return True if the value changed."""
+        value = bool(paused)
+        if self._state.paused is value:
+            return False
+        self._state.paused = value
+        self._save_state()
+        return True
+
+    async def send_plain_text(self, chat_id: Union[int, str], text: str) -> None:
+        """Send a plain-text reply to ``chat_id`` (not the group card chat)."""
+        await self._call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
+        )
+
+    async def poll_control_commands(self, handler) -> None:
+        """Long-poll getUpdates and dispatch authorized private control commands.
+
+        This process does not expose a webhook. A failed deleteWebhook at
+        start is logged and ignored so getUpdates can still be attempted.
+        """
+        try:
+            await self._call("deleteWebhook", {})
+        except TelegramError as exc:
+            logger.warning("deleteWebhook failed: %s", exc)
+        offset = 0
+        while True:
+            try:
+                updates = await self._get_updates(offset)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("getUpdates failed")
+                await asyncio.sleep(3)
+                continue
+            for update in updates:
+                if not isinstance(update, dict):
+                    continue
+                update_id = update.get("update_id")
+                if isinstance(update_id, int) and update_id + 1 > offset:
+                    offset = update_id + 1
+                parsed = extract_control_command(
+                    update,
+                    control_user_id=self._control_user_id,
+                )
+                if parsed is None:
+                    continue
+                command, reply_chat_id = parsed
+                try:
+                    await handler(command, reply_chat_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Control command %s failed", command)
+
+    async def _get_updates(self, offset: int) -> list[Any]:
+        result = await self._call(
+            "getUpdates",
+            {
+                "offset": offset,
+                "timeout": 25,
+                "allowed_updates": ["message"],
+            },
+            timeout=40.0,
+            expect_list=True,
+        )
+        return result if isinstance(result, list) else []
 
     def _prepare_cycle(self, key: str, status_value: Optional[str]) -> None:
         if not _should_open_new_message(self._state.last_statuses.get(key), status_value):
@@ -164,10 +245,20 @@ class TelegramCardSink:
             },
         )
 
-    async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        expect_list: bool = False,
+    ) -> Any:
         client = await self._client_obj()
         url = f"{TELEGRAM_API}/bot{self._token}/{method}"
-        response = await client.post(url, json=payload)
+        if timeout is None:
+            response = await client.post(url, json=payload)
+        else:
+            response = await client.post(url, json=payload, timeout=timeout)
         try:
             body = response.json()
         except ValueError as exc:
@@ -176,6 +267,8 @@ class TelegramCardSink:
             description = body.get("description") or response.text
             raise TelegramError(f"{method} failed: {description}")
         result = body.get("result")
+        if expect_list:
+            return result if isinstance(result, list) else []
         return result if isinstance(result, dict) else {}
 
     def _load_state(self) -> LocalRelayState:
@@ -218,11 +311,13 @@ class TelegramCardSink:
             for key, value in raw_opened.items():
                 if isinstance(value, int) and value > 0:
                     opened_at[str(key)] = value
+        paused = raw.get("paused") is True
         return LocalRelayState(
             message_ids=parsed,
             last_statuses=statuses,
             close_notice_ids=close_notice_ids,
             opened_at=opened_at,
+            paused=paused,
         )
 
     def _save_state(self) -> None:
@@ -234,6 +329,7 @@ class TelegramCardSink:
             "last_statuses": self._state.last_statuses,
             "close_notice_ids": self._state.close_notice_ids,
             "opened_at": self._state.opened_at,
+            "paused": self._state.paused,
         }
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(path)

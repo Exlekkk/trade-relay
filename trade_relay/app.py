@@ -32,6 +32,7 @@ class TradeRelayApp:
             config.telegram_bot_token,
             config.telegram_chat_id,
             config.state_file,
+            control_user_id=config.telegram_control_user_id,
         )
         self.watch = UserDataWatch(
             self.client,
@@ -43,16 +44,42 @@ class TradeRelayApp:
 
     async def run(self) -> None:
         try:
-            await self.watch.run()
+            async with asyncio.TaskGroup() as group:
+                group.create_task(self.watch.run(), name="user-data-watch")
+                group.create_task(
+                    self.telegram.poll_control_commands(self.handle_control_command),
+                    name="telegram-control-poll",
+                )
         finally:
             await self.telegram.aclose()
             await self.client.aclose()
 
+    async def handle_control_command(self, command: str, chat_id: int) -> None:
+        if command == "stop":
+            if not self.telegram.set_paused(True):
+                await self.telegram.send_plain_text(chat_id, "已经是暂停状态")
+                return
+            await self.telegram.send_plain_text(chat_id, "已暂停追踪")
+            logger.info("Tracking paused")
+            return
+        if command == "play":
+            if not self.telegram.is_paused():
+                await self.telegram.send_plain_text(chat_id, "已经在追踪")
+                return
+            self.telegram.set_paused(False)
+            await self.telegram.send_plain_text(chat_id, "已恢复追踪")
+            logger.info("Tracking resumed; taking a fresh snapshot")
+            await self.watch.refresh_snapshot()
+
     async def handle_snapshot(self, changes: list[CardChange]) -> None:
+        if self.telegram.is_paused():
+            return
         for change in changes:
             await self._publish(change.card)
 
     async def handle_changes(self, changes: list[CardChange]) -> None:
+        if self.telegram.is_paused():
+            return
         for change in changes:
             await self._route(change)
 

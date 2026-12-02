@@ -437,6 +437,10 @@ class UserDataWatch:
             except asyncio.CancelledError:
                 pass
 
+    async def refresh_snapshot(self) -> None:
+        """Reload open orders and positions from REST and emit a snapshot."""
+        await self._emit_snapshot()
+
     async def _emit_snapshot(self) -> None:
         orders, positions = await self._client.snapshot()
         event_time = int(time.time() * 1000)

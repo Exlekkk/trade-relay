@@ -275,3 +275,4 @@ class LocalRelayState:
     last_statuses: dict[str, str] = field(default_factory=dict)
     close_notice_ids: dict[str, int] = field(default_factory=dict)
     opened_at: dict[str, int] = field(default_factory=dict)
+    paused: bool = False
