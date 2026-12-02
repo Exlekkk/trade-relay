@@ -268,3 +268,32 @@ async def _opened_at(tmp_path) -> None:
     raw = json.loads(state_file.read_text(encoding="utf-8"))
     assert key not in raw.get("opened_at", {})
     await client2.aclose()
+
+
+def test_paused_defaults_false_and_persists(tmp_path) -> None:
+    asyncio.run(_paused_persists(tmp_path))
+
+
+async def _paused_persists(tmp_path) -> None:
+    state_file = tmp_path / "state.json"
+    sink = TelegramCardSink("demo-token", "-100", state_file, control_user_id="424242424")
+    assert sink.is_paused() is False
+    assert sink.set_paused(True) is True
+    assert sink.set_paused(True) is False
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["paused"] is True
+    await sink.aclose()
+
+    sink2 = TelegramCardSink("demo-token", "-100", state_file, control_user_id="424242424")
+    assert sink2.is_paused() is True
+    assert sink2.set_paused(False) is True
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["paused"] is False
+    await sink2.aclose()
+
+
+def test_missing_paused_key_defaults_to_running(tmp_path) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text('{"message_ids": {"BTCUSDT:BOTH": 1}}\n', encoding="utf-8")
+    sink = TelegramCardSink("demo-token", "-100", state_file)
+    assert sink.is_paused() is False

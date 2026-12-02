@@ -37,6 +37,13 @@ def _require(name: str) -> str:
     return raw
 
 
+def _require_telegram_user_id(name: str) -> str:
+    raw = _require(name)
+    if not raw.isdigit():
+        raise ConfigError(f"{name} must be a numeric Telegram user id.")
+    return raw
+
+
 def _debounce_seconds() -> int:
     raw = os.getenv("DEBOUNCE_SECONDS", "").strip()
     if not raw:
@@ -56,6 +63,7 @@ class Config:
     binance_api_secret: str
     telegram_bot_token: str
     telegram_chat_id: str
+    telegram_control_user_id: str
     debounce_seconds: int = DEFAULT_DEBOUNCE_SECONDS
     state_file: Path = DEFAULT_STATE_FILE
     show_size: bool = True
@@ -81,6 +89,7 @@ def load_config(env_file: Path | None = None) -> Config:
         binance_api_secret=_require("BINANCE_API_SECRET"),
         telegram_bot_token=_require("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id=_require("TELEGRAM_CHAT_ID"),
+        telegram_control_user_id=_require_telegram_user_id("TELEGRAM_CONTROL_USER_ID"),
         debounce_seconds=_debounce_seconds(),
         state_file=Path(os.getenv("STATE_FILE", str(DEFAULT_STATE_FILE))).expanduser(),
         show_size=_truthy(os.getenv("SHOW_SIZE"), False),

@@ -15,11 +15,26 @@ class FakeSink:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, CardStatus | None]] = []
         self.notices: list[tuple[str, str]] = []
+        self.replies: list[tuple[int | str, str]] = []
         self._notice_sent: set[str] = set()
         self._opened_at: dict[str, int] = {}
+        self._paused = False
 
     def close_notice_sent(self, key: str) -> bool:
         return key in self._notice_sent
+
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def set_paused(self, paused: bool) -> bool:
+        value = bool(paused)
+        if self._paused is value:
+            return False
+        self._paused = value
+        return True
+
+    async def send_plain_text(self, chat_id: int | str, text: str) -> None:
+        self.replies.append((chat_id, text))
 
     def opened_at_for(self, key: str) -> int | None:
         value = self._opened_at.get(key)
@@ -49,6 +64,7 @@ def _config(tmp_path: Path) -> Config:
         binance_api_secret="demo-secret",
         telegram_bot_token="demo-token",
         telegram_chat_id="-100",
+        telegram_control_user_id="424242424",
         debounce_seconds=20,
         state_file=tmp_path / "state.json",
         show_size=False,
@@ -206,4 +222,67 @@ async def _notice_hold_time(tmp_path: Path) -> None:
     assert "开仓量    0.01 BTC" in notice
     assert "持仓时间  1小时24分" in notice
     assert notice.index("开仓量    0.01 BTC") < notice.index("收益      +67.16 USDT") < notice.index("持仓时间  1小时24分") < notice.index("update")
+    await app.client.aclose()
+
+
+class FakeWatch:
+    def __init__(self, app: TradeRelayApp | None = None) -> None:
+        self.snapshots = 0
+        self.app = app
+
+    async def refresh_snapshot(self) -> None:
+        self.snapshots += 1
+        if self.app is not None:
+            await self.app.handle_snapshot([])
+
+
+def _filled_change() -> CardChange:
+    card = TradeCardState(
+        key="BTCUSDT:LONG",
+        symbol="BTCUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.FILLED,
+        filled_entry=Decimal("61696.1"),
+        quantity=Decimal("0.01"),
+    )
+    return CardChange(key=card.key, reason=ChangeReason.FILL, card=card)
+
+
+def test_stop_mutes_cards_and_play_resumes_from_snapshot(tmp_path: Path) -> None:
+    asyncio.run(_stop_and_play(tmp_path))
+
+
+async def _stop_and_play(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    watch = FakeWatch(app)
+    app.telegram = sink
+    app.watch = watch
+    private_chat = 424242424
+
+    await app._route(_filled_change())
+    assert len(sink.calls) == 1
+
+    await app.handle_control_command("stop", private_chat)
+    assert sink.replies == [(private_chat, "已暂停追踪")]
+    assert sink.is_paused() is True
+
+    await app.handle_changes([_filled_change()])
+    await app.handle_snapshot([_filled_change()])
+    assert len(sink.calls) == 1
+
+    await app.handle_control_command("stop", private_chat)
+    assert sink.replies == [(private_chat, "已暂停追踪"), (private_chat, "已经是暂停状态")]
+    assert watch.snapshots == 0
+
+    await app.handle_control_command("play", private_chat)
+    assert sink.replies[-1] == (private_chat, "已恢复追踪")
+    assert sink.is_paused() is False
+    assert watch.snapshots == 1
+
+    await app.handle_control_command("play", private_chat)
+    assert sink.replies[-1] == (private_chat, "已经在追踪")
+    assert watch.snapshots == 1
+    assert all(chat_id == private_chat for chat_id, _ in sink.replies)
     await app.client.aclose()

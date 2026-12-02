@@ -26,7 +26,7 @@ Create a **dedicated** Binance API key for this bot:
 - Enable reading. Do **not** enable withdrawals.
 - If Binance requires a futures permission for the user-data stream, still never grant this project the right to trade — this code has no trading, cancel, transfer, or withdrawal endpoints.
 - Restrict the key to trusted IPs when you can.
-- Put the key, the Telegram bot token, and the chat id in a local `.env` only.
+- Put the key, the Telegram bot token, the group chat id, and the control user id in a local `.env` only.
 
 **Secrets must never be committed.** `.env` is gitignored. Only `.env.example` (placeholders, no real values) belongs in git.
 
@@ -37,6 +37,7 @@ Create a **dedicated** Binance API key for this bot:
 3. An in-memory book turns those events into a per-trade card (symbol + position side): 开单 / 已改价 / 已开仓 / 已挂平仓 / 已改平仓 / 已减仓 / 已平仓 / 已撤单. Quantity and notional stay off unless configured. A stop-loss line is shown only when a real SL is working; a reduce-only LIMIT is the close-limit (平仓挂单), not an empty TP placeholder.
 4. Every card change, including entry-price and close-limit amendments, updates Telegram immediately.
 5. Telegram `sendMessage` creates the card; later changes on the same trade use `editMessageText`. After 已撤单 or 已平仓, the next trade on that key is a new `sendMessage`. Message ids and the last published status are stored in a local, gitignored state file.
+6. The process long-polls Telegram `getUpdates` in-process (no webhook). The configured control user can send `/stop` or `/play` in a private chat with the bot to pause or resume card broadcasts. Cards still go only to the configured group. While paused, the user-data stream stays connected and the account `listenKey` is not deleted. `/play` takes a fresh REST snapshot and does not replay events from the pause window.
 
 ## Setup
 
@@ -47,7 +48,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# edit .env with the read-only Binance key and Telegram bot token / group chat id
+# edit .env with the read-only Binance key, Telegram bot token, group chat id, and control user id
 ```
 
 Add the Telegram bot to the private group, then run:
@@ -62,7 +63,7 @@ A sample systemd unit is in `systemd/trade-relay.service` (uses `EnvironmentFile
 
 ## Tests
 
-Unit tests cover card rendering, book state transitions, Telegram send-or-edit, and publish routing only. They do not call Binance or Telegram.
+Unit tests cover card rendering, book state transitions, Telegram send-or-edit, publish routing, and private /stop /play command handling only. They do not call Binance or Telegram.
 
 ```bash
 pytest
