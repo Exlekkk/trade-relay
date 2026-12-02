@@ -43,14 +43,18 @@ class TradeRelayApp:
         )
 
     async def run(self) -> None:
+        watch_task = asyncio.create_task(self.watch.run(), name="user-data-watch")
+        poll_task = asyncio.create_task(
+            self.telegram.poll_control_commands(self.handle_control_command),
+            name="telegram-control-poll",
+        )
         try:
-            async with asyncio.TaskGroup() as group:
-                group.create_task(self.watch.run(), name="user-data-watch")
-                group.create_task(
-                    self.telegram.poll_control_commands(self.handle_control_command),
-                    name="telegram-control-poll",
-                )
+            await asyncio.gather(watch_task, poll_task)
         finally:
+            for task in (watch_task, poll_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(watch_task, poll_task, return_exceptions=True)
             await self.telegram.aclose()
             await self.client.aclose()
 

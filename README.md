@@ -41,7 +41,7 @@ Create a **dedicated** Binance API key for this bot:
 
 ## Setup
 
-Python 3.11 or newer.
+Python 3.10 or newer.
 
 ```bash
 python3 -m venv venv

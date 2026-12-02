@@ -286,3 +286,66 @@ async def _stop_and_play(tmp_path: Path) -> None:
     assert watch.snapshots == 1
     assert all(chat_id == private_chat for chat_id, _ in sink.replies)
     await app.client.aclose()
+
+
+def test_run_does_not_use_taskgroup() -> None:
+    import inspect
+
+    source = inspect.getsource(TradeRelayApp.run)
+    assert "TaskGroup" not in source
+    assert "asyncio.gather" in source
+    assert "create_task" in source
+
+
+def test_run_starts_watch_and_poll_then_closes(tmp_path: Path) -> None:
+    asyncio.run(_run_starts_and_closes(tmp_path))
+
+
+async def _run_starts_and_closes(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    started = {"watch": False, "poll": False}
+    cancelled = {"watch": False, "poll": False}
+    closed: list[str] = []
+
+    class Watch:
+        async def run(self) -> None:
+            started["watch"] = True
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled["watch"] = True
+                raise
+
+    class Sink(FakeSink):
+        async def poll_control_commands(self, handler) -> None:
+            started["poll"] = True
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled["poll"] = True
+                raise
+
+        async def aclose(self) -> None:
+            closed.append("telegram")
+
+    class Client:
+        async def aclose(self) -> None:
+            closed.append("client")
+
+    app.watch = Watch()
+    app.telegram = Sink()
+    await app.client.aclose()
+    app.client = Client()
+    task = asyncio.create_task(app.run())
+    for _ in range(100):
+        if started["watch"] and started["poll"]:
+            break
+        await asyncio.sleep(0.01)
+    assert started == {"watch": True, "poll": True}
+    task.cancel()
+    try:
+        await asyncio.wait_for(task, timeout=2)
+    except asyncio.CancelledError:
+        pass
+    assert cancelled == {"watch": True, "poll": True}
+    assert closed == ["telegram", "client"]
