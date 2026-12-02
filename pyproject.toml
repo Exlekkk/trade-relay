@@ -3,7 +3,7 @@ name = "trade-relay"
 version = "0.1.0"
 description = "Broadcast Binance futures order updates to a Telegram group as a live trade card"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 # Runtime pins live in requirements.txt
 
 [tool.pytest.ini_options]
