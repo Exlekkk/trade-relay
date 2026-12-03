@@ -18,6 +18,13 @@ from trade_relay.telegram_out import TelegramCardSink
 
 logger = logging.getLogger(__name__)
 
+_TERMINAL_CARD_STATUSES = frozenset({CardStatus.CLOSED, CardStatus.CANCELED})
+
+
+def _is_live_card(card: TradeCardState) -> bool:
+    """True when the card is an open position or a working entry/close order."""
+    return card.status not in _TERMINAL_CARD_STATUSES
+
 
 class TradeRelayApp:
     def __init__(self, config: Config) -> None:
@@ -70,13 +77,13 @@ class TradeRelayApp:
             await self._handle_update(chat_id)
 
     async def _handle_update(self, chat_id: int) -> None:
-        """Unpause, refresh from REST, and resend the latest card as a new message.
+        """Unpause, refresh from REST, and resend the latest live card as a new message.
 
         A fresh snapshot updates the in-memory book without publishing every
-        card (and without replaying the pause window). The single latest
-        operation is then sent with sendMessage, even if a leftover
-        non-terminal card already exists for that key. If already unpaused,
-        the resend still happens.
+        card (and without replaying the pause window). Only a live operation
+        (not CLOSED or CANCELED) is sent with sendMessage, even if a leftover
+        non-terminal card already exists for that key. Finished trades still
+        in memory are not resent. If already unpaused, the resend still happens.
         """
         was_paused = self.telegram.is_paused()
         prior = self.book.latest_card()
@@ -88,13 +95,15 @@ class TradeRelayApp:
             logger.exception("Fresh snapshot failed during /update")
         card = None
         if prior is not None:
-            card = self.book.get_card(prior.key) or prior
+            refreshed = self.book.get_card(prior.key)
+            if refreshed is not None and _is_live_card(refreshed):
+                card = refreshed
         if card is None:
             card = self.book.latest_card()
         if was_paused:
             self.telegram.set_paused(False)
             logger.info("Tracking resumed; took a fresh snapshot")
-        if card is None:
+        if card is None or not _is_live_card(card):
             if not snapshot_ok:
                 text = "已恢复追踪，但刷新账户快照失败" if was_paused else "刷新账户快照失败"
             else:
