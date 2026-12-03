@@ -782,3 +782,59 @@ def test_position_open_without_order_fill_uses_position_event_time() -> None:
     changes = book.apply_position(_position("0.01", "61696.1"), event_time=321)
     assert changes[0].card.status == CardStatus.FILLED
     assert changes[0].card.opened_event_time == 321
+
+
+def test_latest_card_picks_single_newest_by_event_time() -> None:
+    from trade_relay.models import TradeCardState
+
+    book = AccountBook()
+    assert book.latest_card() is None
+    older = TradeCardState(
+        key="ETHUSDT:LONG",
+        symbol="ETHUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.FILLED,
+        updated_event_time=1000,
+        opened_event_time=900,
+    )
+    newer = TradeCardState(
+        key="BTCUSDT:SHORT",
+        symbol="BTCUSDT",
+        position_side="SHORT",
+        side="SHORT",
+        status=CardStatus.REDUCED,
+        updated_event_time=2000,
+        opened_event_time=1500,
+    )
+    book._cards[older.key] = older
+    book._cards[newer.key] = newer
+    assert book.latest_card() is newer
+
+
+def test_latest_card_tie_prefers_live_over_closed() -> None:
+    from trade_relay.models import TradeCardState
+
+    book = AccountBook()
+    closed = TradeCardState(
+        key="ETHUSDT:LONG",
+        symbol="ETHUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.CLOSED,
+        updated_event_time=2000,
+        opened_event_time=100,
+    )
+    live = TradeCardState(
+        key="BTCUSDT:SHORT",
+        symbol="BTCUSDT",
+        position_side="SHORT",
+        side="SHORT",
+        status=CardStatus.FILLED,
+        updated_event_time=2000,
+        opened_event_time=50,
+    )
+    book._cards[closed.key] = closed
+    book._cards[live.key] = live
+    assert book.latest_card() is live
+

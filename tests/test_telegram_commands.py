@@ -1,4 +1,4 @@
-"""Private /stop and /play command parsing (no live Telegram calls)."""
+"""Private /stop and /update command parsing (no live Telegram calls)."""
 
 from __future__ import annotations
 
@@ -28,18 +28,21 @@ def _update(
 
 def test_parse_control_text_accepts_plain_and_at_forms() -> None:
     assert parse_control_text("/stop") == "stop"
-    assert parse_control_text("/play") == "play"
+    assert parse_control_text("/update") == "update"
     assert parse_control_text("  /STOP  ") == "stop"
-    assert parse_control_text("/Play@ExampleBot") == "play"
+    assert parse_control_text("/Update@ExampleBot") == "update"
     assert parse_control_text("/stop@ExampleBot") == "stop"
 
 
-def test_parse_control_text_ignores_chatter_and_arguments() -> None:
+def test_parse_control_text_ignores_play_chatter_and_arguments() -> None:
     assert parse_control_text(None) is None
     assert parse_control_text("") is None
     assert parse_control_text("stop") is None
     assert parse_control_text("/status") is None
+    assert parse_control_text("/play") is None
+    assert parse_control_text("/Play@ExampleBot") is None
     assert parse_control_text("/stop now") is None
+    assert parse_control_text("/update now") is None
     assert parse_control_text("please /stop") is None
 
 
@@ -49,9 +52,9 @@ def test_authorized_private_commands_are_extracted() -> None:
         control_user_id=CONTROL_USER_ID,
     ) == ("stop", 424242424)
     assert extract_control_command(
-        _update(text="/play@ExampleBot"),
+        _update(text="/update@ExampleBot"),
         control_user_id=CONTROL_USER_ID,
-    ) == ("play", 424242424)
+    ) == ("update", 424242424)
 
 
 def test_group_and_channel_commands_are_ignored() -> None:
@@ -60,19 +63,20 @@ def test_group_and_channel_commands_are_ignored() -> None:
         ("supergroup", GROUP_CHAT_ID),
         ("channel", GROUP_CHAT_ID),
     ):
-        assert (
-            extract_control_command(
-                _update(text="/stop", chat_type=chat_type, chat_id=chat_id, user_id=424242424),
-                control_user_id=CONTROL_USER_ID,
+        for text in ("/stop", "/update"):
+            assert (
+                extract_control_command(
+                    _update(text=text, chat_type=chat_type, chat_id=chat_id, user_id=424242424),
+                    control_user_id=CONTROL_USER_ID,
+                )
+                is None
             )
-            is None
-        )
 
 
 def test_unknown_private_sender_is_ignored() -> None:
     assert (
         extract_control_command(
-            _update(text="/stop", user_id=99, chat_id=99),
+            _update(text="/update", user_id=99, chat_id=99),
             control_user_id=CONTROL_USER_ID,
         )
         is None
@@ -92,7 +96,7 @@ def test_non_command_private_chatter_is_ignored() -> None:
 def test_edited_messages_are_ignored() -> None:
     assert (
         extract_control_command(
-            _update(text="/stop", edited=True),
+            _update(text="/update", edited=True),
             control_user_id=CONTROL_USER_ID,
         )
         is None

@@ -196,6 +196,25 @@ class TelegramCardSink:
         self._remember(key, message_id, status_value)
         return message_id
 
+    async def publish_new(
+        self,
+        key: str,
+        html: str,
+        status: Union[CardStatus, str, None] = None,
+    ) -> int:
+        """Always send a new group message and point later edits at it.
+
+        Used by /update to resend the latest operation. A leftover
+        non-terminal card (for example 已减仓) must not be edited in place.
+        Opened-at and close-notice state for the same cycle are kept.
+        """
+        status_value = _status_value(status)
+        self._state.message_ids.pop(key, None)
+        self._prepared_new_cycles.discard(key)
+        message_id = await self._send(html)
+        self._remember(key, message_id, status_value)
+        return message_id
+
     async def publish_close_notice(self, key: str, html: str) -> Optional[int]:
         """Send one close-notice message per cycle; no-op if already sent."""
         existing = self._state.close_notice_ids.get(key)

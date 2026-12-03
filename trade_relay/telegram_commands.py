@@ -1,16 +1,16 @@
-"""Parse private Telegram /stop and /play commands from getUpdates payloads."""
+"""Parse private Telegram /stop and /update commands from getUpdates payloads."""
 
 from __future__ import annotations
 
 import re
 from typing import Any, Optional
 
-# /stop, /play, and the @BotUsername forms. Arguments are not accepted.
-_COMMAND_RE = re.compile(r"^/(stop|play)(?:@[A-Za-z0-9_]+)?$", re.IGNORECASE)
+# /stop, /update, and the @BotUsername forms. Arguments are not accepted.
+_COMMAND_RE = re.compile(r"^/(stop|update)(?:@[A-Za-z0-9_]+)?$", re.IGNORECASE)
 
 
 def parse_control_text(text: object) -> Optional[str]:
-    """Return ``stop`` or ``play`` when ``text`` is exactly that command."""
+    """Return ``stop`` or ``update`` when ``text`` is exactly that command."""
     if not isinstance(text, str):
         return None
     token = text.strip()

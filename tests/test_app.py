@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 from pathlib import Path
+
+import httpx
 
 from trade_relay.app import TradeRelayApp
 from trade_relay.config import Config
 from trade_relay.models import CardChange, CardStatus, ChangeReason, TradeCardState
+from trade_relay.telegram_out import TelegramCardSink
 
 
 class FakeSink:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, CardStatus | None]] = []
+        self.new_publishes: list[tuple[str, str, CardStatus | None]] = []
         self.notices: list[tuple[str, str]] = []
         self.replies: list[tuple[int | str, str]] = []
         self._notice_sent: set[str] = set()
@@ -48,6 +53,11 @@ class FakeSink:
     async def publish(self, key: str, html: str, status: CardStatus | None = None) -> int:
         self.calls.append((key, html, status))
         return len(self.calls)
+
+    async def publish_new(self, key: str, html: str, status: CardStatus | None = None) -> int:
+        self.calls.append((key, html, status))
+        self.new_publishes.append((key, html, status))
+        return 800 + len(self.new_publishes)
 
     async def publish_close_notice(self, key: str, html: str) -> int:
         self.notices.append((key, html))
@@ -228,11 +238,16 @@ async def _notice_hold_time(tmp_path: Path) -> None:
 class FakeWatch:
     def __init__(self, app: TradeRelayApp | None = None) -> None:
         self.snapshots = 0
+        self.notify_flags: list[bool] = []
         self.app = app
+        self.fail = False
 
-    async def refresh_snapshot(self) -> None:
+    async def refresh_snapshot(self, *, notify: bool = True) -> None:
+        if self.fail:
+            raise RuntimeError("snapshot failed")
         self.snapshots += 1
-        if self.app is not None:
+        self.notify_flags.append(notify)
+        if notify and self.app is not None:
             await self.app.handle_snapshot([])
 
 
@@ -249,17 +264,39 @@ def _filled_change() -> CardChange:
     return CardChange(key=card.key, reason=ChangeReason.FILL, card=card)
 
 
-def test_stop_mutes_cards_and_play_resumes_from_snapshot(tmp_path: Path) -> None:
-    asyncio.run(_stop_and_play(tmp_path))
+def _plant(app: TradeRelayApp, card: TradeCardState) -> None:
+    app.book._cards[card.key] = card
 
 
-async def _stop_and_play(tmp_path: Path) -> None:
+def _short_card(*, status: CardStatus, updated: int, opened: int = 0, key: str = "BTCUSDT:SHORT") -> TradeCardState:
+    return TradeCardState(
+        key=key,
+        symbol=key.split(":")[0],
+        position_side=key.split(":")[1],
+        side=key.split(":")[1] if key.split(":")[1] in {"LONG", "SHORT"} else "SHORT",
+        status=status,
+        filled_entry=Decimal("90000"),
+        quantity=Decimal("0.01"),
+        updated_event_time=updated,
+        opened_event_time=opened,
+    )
+
+
+def test_stop_mutes_cards_and_update_resumes_from_snapshot(tmp_path: Path) -> None:
+    asyncio.run(_stop_and_update(tmp_path))
+
+
+async def _stop_and_update(tmp_path: Path) -> None:
     app = TradeRelayApp(_config(tmp_path))
     sink = FakeSink()
     watch = FakeWatch(app)
     app.telegram = sink
     app.watch = watch
     private_chat = 424242424
+    latest = _short_card(status=CardStatus.REDUCED, updated=2000, opened=1000)
+    older = _short_card(status=CardStatus.FILLED, updated=1000, opened=900, key="ETHUSDT:LONG")
+    _plant(app, older)
+    _plant(app, latest)
 
     await app._route(_filled_change())
     assert len(sink.calls) == 1
@@ -271,20 +308,162 @@ async def _stop_and_play(tmp_path: Path) -> None:
     await app.handle_changes([_filled_change()])
     await app.handle_snapshot([_filled_change()])
     assert len(sink.calls) == 1
+    assert sink.new_publishes == []
 
     await app.handle_control_command("stop", private_chat)
     assert sink.replies == [(private_chat, "已暂停追踪"), (private_chat, "已经是暂停状态")]
     assert watch.snapshots == 0
 
-    await app.handle_control_command("play", private_chat)
-    assert sink.replies[-1] == (private_chat, "已恢复追踪")
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies[-1] == (private_chat, "已恢复追踪，已重发最近一次操作")
     assert sink.is_paused() is False
     assert watch.snapshots == 1
-
-    await app.handle_control_command("play", private_chat)
-    assert sink.replies[-1] == (private_chat, "已经在追踪")
-    assert watch.snapshots == 1
+    assert watch.notify_flags == [False]
+    assert len(sink.new_publishes) == 1
+    assert sink.new_publishes[0][0] == latest.key
+    assert sink.new_publishes[0][2] == CardStatus.REDUCED
+    # Pause-window events are not replayed; only the latest card is resent.
+    assert len(sink.calls) == 2
     assert all(chat_id == private_chat for chat_id, _ in sink.replies)
+    await app.client.aclose()
+
+
+def test_update_while_already_running_still_resends(tmp_path: Path) -> None:
+    asyncio.run(_update_already_running(tmp_path))
+
+
+async def _update_already_running(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    watch = FakeWatch(app)
+    app.telegram = sink
+    app.watch = watch
+    private_chat = 424242424
+    latest = _short_card(status=CardStatus.FILLED, updated=3000, opened=2500)
+    _plant(app, latest)
+    assert sink.is_paused() is False
+
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies[-1] == (private_chat, "已经在追踪，已重发最近一次操作")
+    assert sink.is_paused() is False
+    assert watch.snapshots == 1
+    assert watch.notify_flags == [False]
+    assert len(sink.new_publishes) == 1
+    assert sink.new_publishes[0][0] == latest.key
+    await app.client.aclose()
+
+
+def test_update_with_no_last_operation_acks_nothing_to_resend(tmp_path: Path) -> None:
+    asyncio.run(_update_nothing_to_resend(tmp_path))
+
+
+async def _update_nothing_to_resend(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    watch = FakeWatch(app)
+    app.telegram = sink
+    app.watch = watch
+    private_chat = 424242424
+
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies == [(private_chat, "已经在追踪，没有可重发的操作")]
+    assert sink.new_publishes == []
+    assert watch.snapshots == 1
+
+    await app.handle_control_command("stop", private_chat)
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies[-1] == (private_chat, "已恢复追踪，没有可重发的操作")
+    assert sink.is_paused() is False
+    assert sink.new_publishes == []
+    await app.client.aclose()
+
+
+def test_update_snapshot_failure_without_card_is_acked(tmp_path: Path) -> None:
+    asyncio.run(_update_snapshot_fail(tmp_path))
+
+
+async def _update_snapshot_fail(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    watch = FakeWatch(app)
+    watch.fail = True
+    app.telegram = sink
+    app.watch = watch
+    private_chat = 424242424
+    await app.handle_control_command("stop", private_chat)
+    await app.handle_control_command("update", private_chat)
+    assert sink.is_paused() is False
+    assert sink.replies[-1] == (private_chat, "已恢复追踪，但刷新账户快照失败")
+    assert sink.new_publishes == []
+    await app.client.aclose()
+
+
+def _telegram_store_handler(store: dict):
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        store.setdefault("calls", []).append((path, request.read().decode("utf-8")))
+        if path.endswith("/sendMessage"):
+            message_id = store.get("next_id", 100)
+            store["next_id"] = message_id + 1
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": message_id}})
+        if path.endswith("/editMessageText"):
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": store.get("edit_id", 0)}})
+        return httpx.Response(404, json={"ok": False, "description": "unknown"})
+
+    return handler
+
+
+def test_update_resends_leftover_reduced_card_as_new_message(tmp_path: Path) -> None:
+    asyncio.run(_update_leftover_reduced(tmp_path))
+
+
+async def _update_leftover_reduced(tmp_path: Path) -> None:
+    """A leftover 已减仓 card must be resent with sendMessage, not editMessageText."""
+    store: dict = {"next_id": 6631, "calls": []}
+    transport = httpx.MockTransport(_telegram_store_handler(store))
+    client = httpx.AsyncClient(transport=transport)
+    state_file = tmp_path / "state.json"
+    app = TradeRelayApp(_config(tmp_path))
+    sink = TelegramCardSink("demo-token", "-100", state_file, client=client)
+    watch = FakeWatch(app)
+    app.telegram = sink
+    app.watch = watch
+    key = "BTCUSDT:SHORT"
+    first = await sink.publish(key, "<b>old reduced</b>", status=CardStatus.REDUCED)
+    assert first == 6631
+    assert sink.last_status_for(key) == CardStatus.REDUCED.value
+
+    latest = _short_card(status=CardStatus.FILLED, updated=5000, opened=4000)
+    _plant(app, latest)
+    private_chat = 424242424
+    await app.handle_control_command("update", private_chat)
+    assert sink.message_id_for(key) == 6632
+    assert sink.last_status_for(key) == CardStatus.FILLED.value
+    methods = [path.rsplit("/", 1)[-1] for path, _ in store["calls"]]
+    # Initial leftover card, /update resend, then the private ack.
+    assert methods == ["sendMessage", "sendMessage", "sendMessage"]
+    sends = [json.loads(body) for path, body in store["calls"] if path.endswith("/sendMessage")]
+    assert sends[0]["chat_id"] == "-100"
+    assert sends[0]["parse_mode"] == "HTML"
+    assert sends[1]["chat_id"] == "-100"
+    assert sends[1]["parse_mode"] == "HTML"
+    assert sends[2]["chat_id"] == private_chat
+    assert sends[2]["text"] == "已经在追踪，已重发最近一次操作"
+    assert "parse_mode" not in sends[2]
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["message_ids"][key] == 6632
+    assert raw["last_statuses"][key] == CardStatus.FILLED.value
+    assert sink.is_paused() is False
+
+    # Later stream updates must edit the new message, not 6631.
+    store["edit_id"] = 6632
+    await app._publish(latest.with_status(CardStatus.CLOSE_WORKING))
+    methods = [path.rsplit("/", 1)[-1] for path, _ in store["calls"]]
+    assert methods[-1] == "editMessageText"
+    assert sink.message_id_for(key) == 6632
+    edit_body = json.loads(store["calls"][-1][1])
+    assert edit_body["message_id"] == 6632
+    await client.aclose()
     await app.client.aclose()
 
 
