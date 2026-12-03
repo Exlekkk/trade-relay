@@ -66,14 +66,50 @@ class TradeRelayApp:
             await self.telegram.send_plain_text(chat_id, "已暂停追踪")
             logger.info("Tracking paused")
             return
-        if command == "play":
-            if not self.telegram.is_paused():
-                await self.telegram.send_plain_text(chat_id, "已经在追踪")
-                return
+        if command == "update":
+            await self._handle_update(chat_id)
+
+    async def _handle_update(self, chat_id: int) -> None:
+        """Unpause, refresh from REST, and resend the latest card as a new message.
+
+        A fresh snapshot updates the in-memory book without publishing every
+        card (and without replaying the pause window). The single latest
+        operation is then sent with sendMessage, even if a leftover
+        non-terminal card already exists for that key. If already unpaused,
+        the resend still happens.
+        """
+        was_paused = self.telegram.is_paused()
+        prior = self.book.latest_card()
+        snapshot_ok = True
+        try:
+            await self.watch.refresh_snapshot(notify=False)
+        except Exception:
+            snapshot_ok = False
+            logger.exception("Fresh snapshot failed during /update")
+        card = None
+        if prior is not None:
+            card = self.book.get_card(prior.key) or prior
+        if card is None:
+            card = self.book.latest_card()
+        if was_paused:
             self.telegram.set_paused(False)
-            await self.telegram.send_plain_text(chat_id, "已恢复追踪")
-            logger.info("Tracking resumed; taking a fresh snapshot")
-            await self.watch.refresh_snapshot()
+            logger.info("Tracking resumed; took a fresh snapshot")
+        if card is None:
+            if not snapshot_ok:
+                text = "已恢复追踪，但刷新账户快照失败" if was_paused else "刷新账户快照失败"
+            else:
+                text = "已恢复追踪，没有可重发的操作" if was_paused else "已经在追踪，没有可重发的操作"
+            await self.telegram.send_plain_text(chat_id, text)
+            return
+        try:
+            await self._publish_new(card)
+        except Exception:
+            logger.exception("Failed to resend card %s", card.key)
+            text = "已恢复追踪，但重发最近一次操作失败" if was_paused else "重发最近一次操作失败"
+            await self.telegram.send_plain_text(chat_id, text)
+            return
+        text = "已恢复追踪，已重发最近一次操作" if was_paused else "已经在追踪，已重发最近一次操作"
+        await self.telegram.send_plain_text(chat_id, text)
 
     async def handle_snapshot(self, changes: list[CardChange]) -> None:
         if self.telegram.is_paused():
@@ -133,6 +169,27 @@ class TradeRelayApp:
             )
         except Exception:
             logger.exception("Failed to send close notice %s", card.key)
+
+    async def _publish_new(self, card: TradeCardState) -> None:
+        """Send ``card`` as a new visible group message and remember its id."""
+        opened = card.opened_event_time or self.telegram.opened_at_for(card.key) or 0
+        if opened and opened != card.opened_event_time:
+            card = replace(card, opened_event_time=opened)
+        if card.opened_event_time:
+            self.telegram.remember_opened_at(card.key, card.opened_event_time)
+        html = render_card(
+            card,
+            show_size=self.config.show_size,
+            show_notional=self.config.show_notional,
+            display_tz=self.config.display_tz,
+        )
+        message_id = await self.telegram.publish_new(card.key, html, status=card.status)
+        logger.info(
+            "Resent card %s status=%s message_id=%s",
+            card.key,
+            card.status.value,
+            message_id,
+        )
 
 
 def main(argv: list[str] | None = None) -> None:

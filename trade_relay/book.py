@@ -68,6 +68,24 @@ class AccountBook:
     def get_card(self, key: str) -> Optional[TradeCardState]:
         return self._cards.get(key)
 
+    def latest_card(self) -> Optional[TradeCardState]:
+        """Return the single most recently updated card, if any.
+
+        "Last operation" is the card with the highest ``updated_event_time``.
+        Ties prefer a live (non-closed, non-canceled) card, then a later
+        ``opened_event_time``, then the card key for a stable choice.
+        """
+        cards = list(self._cards.values())
+        if not cards:
+            return None
+        terminal = {CardStatus.CLOSED, CardStatus.CANCELED}
+
+        def _rank(card: TradeCardState) -> tuple[int, int, int, str]:
+            live = 0 if card.status in terminal else 1
+            return (card.updated_event_time, live, card.opened_event_time, card.key)
+
+        return max(cards, key=_rank)
+
     def apply_snapshot(
         self,
         orders: Iterable[WorkingOrder],

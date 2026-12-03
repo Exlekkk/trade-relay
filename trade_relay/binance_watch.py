@@ -437,15 +437,22 @@ class UserDataWatch:
             except asyncio.CancelledError:
                 pass
 
-    async def refresh_snapshot(self) -> None:
-        """Reload open orders and positions from REST and emit a snapshot."""
-        await self._emit_snapshot()
+    async def refresh_snapshot(self, *, notify: bool = True) -> None:
+        """Reload open orders and positions from REST.
 
-    async def _emit_snapshot(self) -> None:
+        When ``notify`` is true (the default, used on start and reconnect),
+        snapshot card changes are emitted to the Telegram publisher. /update
+        refreshes the book without emitting, then resends only the latest
+        operation as a new group message.
+        """
+        await self._emit_snapshot(notify=notify)
+
+    async def _emit_snapshot(self, *, notify: bool = True) -> None:
         orders, positions = await self._client.snapshot()
         event_time = int(time.time() * 1000)
         changes = self._book.apply_snapshot(orders, positions, event_time=event_time)
-        await _maybe_await(self._on_snapshot, changes)
+        if notify:
+            await _maybe_await(self._on_snapshot, changes)
 
     async def _keepalive_loop(self, listen_key: str) -> None:
         while not self._stop.is_set():

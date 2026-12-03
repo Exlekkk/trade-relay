@@ -297,3 +297,35 @@ def test_missing_paused_key_defaults_to_running(tmp_path) -> None:
     state_file.write_text('{"message_ids": {"BTCUSDT:BOTH": 1}}\n', encoding="utf-8")
     sink = TelegramCardSink("demo-token", "-100", state_file)
     assert sink.is_paused() is False
+
+
+def test_publish_new_sends_even_for_reduced_card(tmp_path) -> None:
+    asyncio.run(_publish_new_reduced(tmp_path))
+
+
+async def _publish_new_reduced(tmp_path) -> None:
+    store: dict[str, Any] = {"next_id": 6631}
+    transport = httpx.MockTransport(_handler_factory(store))
+    client = httpx.AsyncClient(transport=transport)
+    state_file = tmp_path / "state.json"
+    sink = TelegramCardSink("demo-token", "-100", state_file, client=client)
+    key = "BTCUSDT:SHORT"
+    first = await sink.publish(key, "<b>reduced</b>", status=CardStatus.REDUCED)
+    assert first == 6631
+    # Regular publish would edit the leftover reduced card.
+    edited = await sink.publish(key, "<b>still reduced</b>", status=CardStatus.REDUCED)
+    assert edited == 6631
+    resent = await sink.publish_new(key, "<b>resend</b>", status=CardStatus.REDUCED)
+    assert resent == 6632
+    assert sink.message_id_for(key) == 6632
+    assert sink.last_status_for(key) == CardStatus.REDUCED.value
+    later = await sink.publish(key, "<b>close working</b>", status=CardStatus.CLOSE_WORKING)
+    assert later == 6632
+    assert _methods(store) == [
+        "sendMessage",
+        "editMessageText",
+        "sendMessage",
+        "editMessageText",
+    ]
+    await client.aclose()
+
