@@ -378,6 +378,63 @@ async def _update_nothing_to_resend(tmp_path: Path) -> None:
     await app.client.aclose()
 
 
+def test_update_does_not_resend_closed_card(tmp_path: Path) -> None:
+    asyncio.run(_update_skips_terminal(tmp_path, CardStatus.CLOSED))
+
+
+def test_update_does_not_resend_canceled_card(tmp_path: Path) -> None:
+    asyncio.run(_update_skips_terminal(tmp_path, CardStatus.CANCELED))
+
+
+async def _update_skips_terminal(tmp_path: Path, status: CardStatus) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    watch = FakeWatch(app)
+    app.telegram = sink
+    app.watch = watch
+    private_chat = 424242424
+    _plant(app, _short_card(status=status, updated=9000, opened=1000))
+
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies == [(private_chat, "已经在追踪，没有可重发的操作")]
+    assert sink.new_publishes == []
+    assert len(sink.calls) == 0
+    assert watch.snapshots == 1
+    assert watch.notify_flags == [False]
+
+    await app.handle_control_command("stop", private_chat)
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies[-1] == (private_chat, "已恢复追踪，没有可重发的操作")
+    assert sink.is_paused() is False
+    assert sink.new_publishes == []
+    assert len(sink.calls) == 0
+    await app.client.aclose()
+
+
+def test_update_resends_live_card_not_a_newer_closed_one(tmp_path: Path) -> None:
+    asyncio.run(_update_prefers_live_over_newer_closed(tmp_path))
+
+
+async def _update_prefers_live_over_newer_closed(tmp_path: Path) -> None:
+    app = TradeRelayApp(_config(tmp_path))
+    sink = FakeSink()
+    watch = FakeWatch(app)
+    app.telegram = sink
+    app.watch = watch
+    private_chat = 424242424
+    live = _short_card(status=CardStatus.CLOSE_WORKING, updated=1000, opened=800)
+    closed = _short_card(status=CardStatus.CLOSED, updated=5000, opened=200, key="ETHUSDT:LONG")
+    _plant(app, live)
+    _plant(app, closed)
+
+    await app.handle_control_command("update", private_chat)
+    assert sink.replies[-1] == (private_chat, "已经在追踪，已重发最近一次操作")
+    assert len(sink.new_publishes) == 1
+    assert sink.new_publishes[0][0] == live.key
+    assert sink.new_publishes[0][2] == CardStatus.CLOSE_WORKING
+    await app.client.aclose()
+
+
 def test_update_snapshot_failure_without_card_is_acked(tmp_path: Path) -> None:
     asyncio.run(_update_snapshot_fail(tmp_path))
 

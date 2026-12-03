@@ -838,3 +838,41 @@ def test_latest_card_tie_prefers_live_over_closed() -> None:
     book._cards[live.key] = live
     assert book.latest_card() is live
 
+
+def test_latest_card_ignores_closed_and_canceled() -> None:
+    from trade_relay.models import TradeCardState
+
+    book = AccountBook()
+    closed = TradeCardState(
+        key="ETHUSDT:LONG",
+        symbol="ETHUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.CLOSED,
+        updated_event_time=3000,
+        opened_event_time=100,
+    )
+    canceled = TradeCardState(
+        key="SOLUSDT:LONG",
+        symbol="SOLUSDT",
+        position_side="LONG",
+        side="LONG",
+        status=CardStatus.CANCELED,
+        updated_event_time=4000,
+        opened_event_time=0,
+    )
+    live = TradeCardState(
+        key="BTCUSDT:SHORT",
+        symbol="BTCUSDT",
+        position_side="SHORT",
+        side="SHORT",
+        status=CardStatus.PLANNED,
+        updated_event_time=1000,
+        opened_event_time=0,
+    )
+    book._cards[closed.key] = closed
+    book._cards[canceled.key] = canceled
+    assert book.latest_card() is None
+    book._cards[live.key] = live
+    assert book.latest_card() is live
+
