@@ -17,6 +17,7 @@ class CardStatus(str, Enum):
     AMENDED = "amended"
     CLOSE_WORKING = "close_working"
     CLOSE_AMENDED = "close_amended"
+    ADDED = "added"
     REDUCED = "reduced"
     CLOSED = "closed"
     CANCELED = "canceled"
@@ -29,11 +30,13 @@ class ChangeReason(str, Enum):
     ENTRY_CANCELED = "entry_canceled"
     FILL = "fill"
     POSITION = "position"
+    ADDED = "added"
     TP_SL = "tp_sl"
     CLOSE_NEW = "close_new"
     CLOSE_AMENDED = "close_amended"
     CLOSE_CANCELED = "close_canceled"
     CLOSE_FILL = "close_fill"
+    CLOSE_DETAILS = "close_details"
     CLOSED = "closed"
 
 
@@ -138,6 +141,7 @@ class WorkingOrder:
     execution_type: str = ""
     last_fill_price: Decimal = ZERO
     realized_pnl: Optional[Decimal] = None
+    last_fill_qty: Decimal = ZERO
 
     @property
     def display_price(self) -> Decimal:
@@ -175,7 +179,15 @@ class WorkingOrder:
         )
 
     def is_entry(self) -> bool:
-        return not self.reduce_only and not self.is_protective()
+        return (
+            self.order_type in ENTRY_ORDER_TYPES
+            and self.side in {"BUY", "SELL"}
+            and not self.is_exit_fill()
+            and not self.is_algo
+        )
+
+    def reduces_hedge_side(self) -> bool:
+        return (self.position_side, self.side) in {("LONG", "SELL"), ("SHORT", "BUY")}
 
     def is_take_profit(self) -> bool:
         return self.order_type in TP_ORDER_TYPES
@@ -189,7 +201,7 @@ class WorkingOrder:
             return False
         if self.is_take_profit():
             return True
-        if self.order_type in LIMIT_ORDER_TYPES and (self.reduce_only or self.close_position):
+        if self.order_type in LIMIT_ORDER_TYPES and (self.reduce_only or self.close_position or self.reduces_hedge_side()):
             return True
         return False
 
@@ -197,7 +209,7 @@ class WorkingOrder:
         """A fill that reduces or closes a position."""
         if self.is_stop_loss() or self.is_take_profit() or self.is_close_exit():
             return True
-        return self.reduce_only or self.close_position
+        return self.reduce_only or self.close_position or self.reduces_hedge_side()
 
     def close_display_price(self) -> Decimal:
         """Price shown as 平仓挂单: trigger for algo TP, else the limit price."""
@@ -254,6 +266,7 @@ class TradeCardState:
     realized_pnl: Optional[Decimal] = None
     updated_event_time: int = 0
     opened_event_time: int = 0
+    added_quantity: Optional[Decimal] = None
 
     def with_status(self, status: CardStatus) -> "TradeCardState":
         return replace(self, status=status)

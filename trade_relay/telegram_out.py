@@ -86,6 +86,19 @@ class TelegramCardSink:
     def is_paused(self) -> bool:
         return bool(self._state.paused)
 
+    def reconcile_snapshot(self, live_keys: list[str]) -> None:
+        """Detach stale message ids without editing or deleting group history."""
+        keep = set(live_keys)
+        known = (set(self._state.message_ids) | set(self._state.opened_at)
+                 | set(self._state.close_notice_ids) | set(self._state.last_statuses))
+        stale = {key for key in known if key not in keep or self.last_status_for(key) in TERMINAL_CARD_STATUSES}
+        for key in stale:
+            self._begin_new_cycle(key)
+            self._state.last_statuses.pop(key, None)
+            self._prepared_new_cycles.discard(key)
+        if stale:
+            self._save_state()
+
     def set_paused(self, paused: bool) -> bool:
         """Set the paused flag. Return True if the value changed."""
         value = bool(paused)
@@ -191,7 +204,11 @@ class TelegramCardSink:
                 if _is_not_modified(exc):
                     self._remember(key, existing, status_value)
                     return existing
-                logger.warning("editMessageText failed for %s (id=%s): %s; sending a new message", key, existing, exc)
+                # A rate limit or temporary failure must never turn an edit
+                # into a fresh broadcast of a historical operation.
+                if "message to edit not found" not in str(exc).lower() or status_value in TERMINAL_CARD_STATUSES:
+                    raise
+                logger.warning("Missing live message for %s (id=%s), replacing it", key, existing)
         message_id = await self._send(html)
         self._remember(key, message_id, status_value)
         return message_id
@@ -209,11 +226,27 @@ class TelegramCardSink:
         Opened-at and close-notice state for the same cycle are kept.
         """
         status_value = _status_value(status)
-        self._state.message_ids.pop(key, None)
-        self._prepared_new_cycles.discard(key)
+        self._prepare_cycle(key, status_value)
         message_id = await self._send(html)
         self._remember(key, message_id, status_value)
         return message_id
+
+    async def publish_add_notice(self, html: str) -> int:
+        """Do not move the editable card or use up the close notice."""
+        return await self._send(html)
+
+    async def edit_close_details(self, key: str, main: str, notice: str) -> None:
+        """Late execution details are edit-only, even if an old message is gone."""
+        if self.last_status_for(key) != CardStatus.CLOSED.value:
+            return
+        for message_id, html in ((self.message_id_for(key), main), (self.close_notice_id_for(key), notice)):
+            if message_id is None:
+                continue
+            try:
+                await self._edit(message_id, html)
+            except Exception as exc:
+                if not _is_not_modified(exc):
+                    logger.warning("Cannot enrich closed message %s for %s", message_id, key)
 
     async def publish_close_notice(self, key: str, html: str) -> Optional[int]:
         """Send one close-notice message per cycle; no-op if already sent."""
@@ -222,6 +255,7 @@ class TelegramCardSink:
             return existing
         message_id = await self._send(html)
         self._state.close_notice_ids[key] = message_id
+        self._state.last_statuses[key] = CardStatus.CLOSED.value
         self._save_state()
         return message_id
 
@@ -369,7 +403,7 @@ def _should_open_new_message(last_status: Optional[str], new_status: Optional[st
     return last_status in TERMINAL_CARD_STATUSES
 
 
-def _is_not_modified(exc: TelegramError) -> bool:
+def _is_not_modified(exc: Exception) -> bool:
     text = str(exc).lower()
     return "message is not modified" in text
 

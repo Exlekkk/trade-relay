@@ -199,10 +199,8 @@ def test_limit_close_fill_is_closed_with_limit_kind() -> None:
 
     # Later ACCOUNT_UPDATE keeps the close price; does not invent a new one.
     closed = book.apply_position(_position("0", "61696.1"), event_time=401)
-    assert closed[0].reason == ChangeReason.CLOSED
-    assert closed[0].card.status == CardStatus.CLOSED
-    assert closed[0].card.filled_close == Decimal("62367.7")
-    assert closed[0].card.close_kind == "limit"
+    assert closed == []  # Already published by the fill, no second change.
+    assert book.get_card("BTCUSDT:BOTH") == changes[0].card
 
 
 def test_market_close_is_closed_with_market_kind() -> None:
@@ -566,10 +564,8 @@ def test_apply_official_market_close() -> None:
     assert closed[0].card.close_kind == "market"
     assert closed[0].card.realized_pnl == Decimal("-0.72")
     flat = apply_user_event(book, ACCOUNT_UPDATE_FLAT)
-    assert flat[0].card.status == CardStatus.CLOSED
-    assert flat[0].card.filled_close == Decimal("66100")
-    assert flat[0].card.close_kind == "market"
-    assert flat[0].card.realized_pnl == Decimal("-0.72")
+    assert flat == []
+    assert book.get_card("BTCUSDT:BOTH") == closed[0].card
 
 
 def test_close_position_limit_is_close_exit_not_entry_or_sl() -> None:

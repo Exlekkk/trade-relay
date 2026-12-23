@@ -11,9 +11,9 @@ from pathlib import Path
 
 from trade_relay.binance_watch import BinanceReadClient, UserDataWatch
 from trade_relay.book import AccountBook, CardChange
-from trade_relay.card import render_card
+from trade_relay.card import render_add_notice, render_card
 from trade_relay.config import Config, ConfigError, load_config
-from trade_relay.models import CardStatus, TradeCardState
+from trade_relay.models import CardStatus, ChangeReason, TradeCardState
 from trade_relay.telegram_out import TelegramCardSink
 
 logger = logging.getLogger(__name__)
@@ -34,12 +34,14 @@ class TradeRelayApp:
             config.state_file,
             control_user_id=config.telegram_control_user_id,
         )
+        self._stream_lock = asyncio.Lock()
         self.watch = UserDataWatch(
             self.client,
             self.book,
             ws_base=config.ws_base,
             on_changes=self.handle_changes,
             on_snapshot=self.handle_snapshot,
+            stream_lock=self._stream_lock,
         )
 
     async def run(self) -> None:
@@ -59,6 +61,11 @@ class TradeRelayApp:
             await self.client.aclose()
 
     async def handle_control_command(self, command: str, chat_id: int) -> None:
+        # Do not interleave /update's REST replacement and a stream publication.
+        async with self._stream_lock:
+            await self._control(command, chat_id)
+
+    async def _control(self, command: str, chat_id: int) -> None:
         if command == "stop":
             if not self.telegram.set_paused(True):
                 await self.telegram.send_plain_text(chat_id, "已经是暂停状态")
@@ -70,30 +77,20 @@ class TradeRelayApp:
             await self._handle_update(chat_id)
 
     async def _handle_update(self, chat_id: int) -> None:
-        """Unpause, refresh from REST, and resend the latest card as a new message.
-
-        A fresh snapshot updates the in-memory book without publishing every
-        card (and without replaying the pause window). The single latest
-        operation is then sent with sendMessage, even if a leftover
-        non-terminal card already exists for that key. If already unpaused,
-        the resend still happens.
-        """
+        """Only a successful, fresh snapshot can authorize a manual resend."""
         was_paused = self.telegram.is_paused()
-        prior = self.book.latest_card()
         snapshot_ok = True
+        card = None
         try:
             await self.watch.refresh_snapshot(notify=False)
+            self.telegram.reconcile_snapshot(self.book.known_keys())
+            card = self.book.latest_card()
         except Exception:
             snapshot_ok = False
             logger.exception("Fresh snapshot failed during /update")
-        card = None
-        if prior is not None:
-            card = self.book.get_card(prior.key) or prior
-        if card is None:
-            card = self.book.latest_card()
         if was_paused:
             self.telegram.set_paused(False)
-            logger.info("Tracking resumed; took a fresh snapshot")
+            logger.info("Tracking resumed, snapshot_ok=%s", snapshot_ok)
         if card is None:
             if not snapshot_ok:
                 text = "已恢复追踪，但刷新账户快照失败" if was_paused else "刷新账户快照失败"
@@ -112,10 +109,9 @@ class TradeRelayApp:
         await self.telegram.send_plain_text(chat_id, text)
 
     async def handle_snapshot(self, changes: list[CardChange]) -> None:
-        if self.telegram.is_paused():
-            return
-        for change in changes:
-            await self._publish(change.card)
+        # Snapshot recovery is silent. A manual /update can publish a live
+        # position; reconnecting on its own must never generate a new alert.
+        self.telegram.reconcile_snapshot(self.book.known_keys())
 
     async def handle_changes(self, changes: list[CardChange]) -> None:
         if self.telegram.is_paused():
@@ -124,42 +120,60 @@ class TradeRelayApp:
             await self._route(change)
 
     async def _route(self, change: CardChange) -> None:
-        # Every card change, including entry-price and close-limit
-        # amendments, publishes immediately. Debounce is not used.
+        if change.reason == ChangeReason.CLOSE_DETAILS:
+            card = self._with_open_time(change.card)
+            await self.telegram.edit_close_details(
+                card.key, self._render(card), self._render(card, closed_notice=True)
+            )
+            return
+        if change.reason == ChangeReason.ADDED:
+            # When there is no anchor (e.g. a silent cold start), publishing
+            # the main card already sends a visible addition notification.
+            anchor = self.telegram.message_id_for(change.key)
+            published = await self._publish(change.card)
+            if anchor is not None and published in (None, anchor):
+                try:
+                    await self.telegram.publish_add_notice(
+                        render_add_notice(change.card, display_tz=self.config.display_tz)
+                    )
+                except Exception:
+                    logger.exception("Failed to send addition notice %s", change.key)
+            return
         await self._publish(change.card)
 
-    async def _publish(self, card: TradeCardState) -> None:
-        opened = card.opened_event_time or self.telegram.opened_at_for(card.key) or 0
+    def _with_open_time(self, card: TradeCardState) -> TradeCardState:
+        opened = card.opened_event_time
+        if not opened and card.status not in {CardStatus.PLANNED, CardStatus.AMENDED, CardStatus.CANCELED}:
+            opened = self.telegram.opened_at_for(card.key) or 0
         if opened and opened != card.opened_event_time:
             card = replace(card, opened_event_time=opened)
-        if card.opened_event_time:
-            self.telegram.remember_opened_at(card.key, card.opened_event_time)
-        html = render_card(
+        return card
+
+    def _render(self, card: TradeCardState, *, closed_notice: bool = False) -> str:
+        return render_card(
             card,
             show_size=self.config.show_size,
             show_notional=self.config.show_notional,
             display_tz=self.config.display_tz,
+            closed_notice=closed_notice,
         )
-        try:
-            message_id = await self.telegram.publish(card.key, html, status=card.status)
-            logger.info(
-                "Updated card %s status=%s message_id=%s",
-                card.key,
-                card.status.value,
-                message_id,
-            )
-        except Exception:
-            logger.exception("Failed to publish card %s", card.key)
-            return
+
+    async def _publish(self, card: TradeCardState) -> int | None:
+        card = self._with_open_time(card)
+        message_id = None
+        # A trade discovered silently at startup may not have a group card.
+        # For such a trade, send just the real close notice, never two cards.
+        if card.status not in {CardStatus.CLOSED, CardStatus.CANCELED} or self.telegram.message_id_for(card.key):
+            try:
+                message_id = await self.telegram.publish(card.key, self._render(card), status=card.status)
+                logger.info("Updated card %s status=%s message_id=%s", card.key, card.status.value, message_id)
+                if card.opened_event_time:
+                    self.telegram.remember_opened_at(card.key, card.opened_event_time)
+            except Exception:
+                logger.exception("Failed to publish card %s", card.key)
         if card.status != CardStatus.CLOSED or self.telegram.close_notice_sent(card.key):
-            return
-        notice_html = render_card(
-            card,
-            show_size=self.config.show_size,
-            show_notional=self.config.show_notional,
-            display_tz=self.config.display_tz,
-            closed_notice=True,
-        )
+            return message_id
+        notice_html = self._render(card, closed_notice=True)
         try:
             notice_id = await self.telegram.publish_close_notice(card.key, notice_html)
             logger.info(
@@ -169,21 +183,15 @@ class TradeRelayApp:
             )
         except Exception:
             logger.exception("Failed to send close notice %s", card.key)
+        return message_id
 
     async def _publish_new(self, card: TradeCardState) -> None:
         """Send ``card`` as a new visible group message and remember its id."""
-        opened = card.opened_event_time or self.telegram.opened_at_for(card.key) or 0
-        if opened and opened != card.opened_event_time:
-            card = replace(card, opened_event_time=opened)
+        card = self._with_open_time(card)
+        html = self._render(card)
+        message_id = await self.telegram.publish_new(card.key, html, status=card.status)
         if card.opened_event_time:
             self.telegram.remember_opened_at(card.key, card.opened_event_time)
-        html = render_card(
-            card,
-            show_size=self.config.show_size,
-            show_notional=self.config.show_notional,
-            display_tz=self.config.display_tz,
-        )
-        message_id = await self.telegram.publish_new(card.key, html, status=card.status)
         logger.info(
             "Resent card %s status=%s message_id=%s",
             card.key,

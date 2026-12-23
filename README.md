@@ -10,7 +10,7 @@ Friends read the card and place their own orders. This is a **signal broadcast**
 
 - Watch a leader account with a **read-only** Binance API key
 - Track working orders (new / amend / cancel), fills and position changes, reduce-only close limits, and TP/SL (including algo / conditional orders)
-- Edit a single Telegram message per trade when something changes, instead of spamming a new message for every tweak
+- Keep one editable Telegram card per trade, with separate notifications for confirmed additions and the final close
 - After 已撤单 or 已平仓, the next trade on the same symbol and side starts a new Telegram message
 
 **Is not**
@@ -32,12 +32,12 @@ Create a **dedicated** Binance API key for this bot:
 
 ## How it works
 
-1. On start (and after every reconnect) the bot takes a REST snapshot of open orders, positions, and open algo / conditional orders.
-2. It keeps a `listenKey` and follows the USD-M futures **user data stream** (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `ALGO_UPDATE`). On stop or uninstall the bot drops only its websocket; it does not DELETE the account listenKey.
-3. An in-memory book turns those events into a per-trade card (symbol + position side): 开单 / 已改价 / 已开仓 / 已挂平仓 / 已改平仓 / 已减仓 / 已平仓 / 已撤单. Quantity and notional stay off unless configured. A stop-loss line is shown only when a real SL is working; a reduce-only LIMIT is the close-limit (平仓挂单), not an empty TP placeholder.
-4. Every card change, including entry-price and close-limit amendments, updates Telegram immediately.
-5. Telegram `sendMessage` creates the card; later changes on the same trade use `editMessageText`. After 已撤单 or 已平仓, the next trade on that key is a new `sendMessage`. Message ids and the last published status are stored in a local, gitignored state file.
-6. The process long-polls Telegram `getUpdates` in-process (no webhook). The configured control user can send `/stop` or `/update` in a private chat with the bot to pause broadcasts or resume them. Cards still go only to the configured group. While paused, the user-data stream stays connected and the account `listenKey` is not deleted. `/update` takes a fresh REST snapshot, does not replay events from the pause window, and resends the latest known operation to the group as a new message (not an edit of an old card). If broadcasts are already running, `/update` still resends that latest operation.
+1. On start and reconnect the bot opens the USD-M user stream and takes a **silent** REST snapshot. Live positions and working entries form the baseline. Old message links for inactive trades are detached locally. Group history is left intact.
+2. The bot follows `ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE` and `ALGO_UPDATE`. Stopping the service drops the local websocket and leaves the account listenKey in place.
+3. A working entry limit creates 开单. Price changes, fills, reductions and changes to working exits update the same card (α). A leftover TP/SL or reduce-only order by itself cannot start a trade. Duplicate and stale events are ignored.
+4. A confirmed same-direction size increase updates α with 已加仓, the increase, total size and new average entry. A separate short message alerts the group. If α itself has to be sent as a new message, it serves as the alert. Each distinct confirmed increase counts separately, including partial fills. If the position event is missing after a same-direction fill, a read-only position check runs after one second. Cumulative order fills are never summed into the live size.
+5. A full close updates α and sends one close notice (β). A late fill from the same transaction can edit the close price and realized PnL in place. Finished trades are excluded from manual resends. Message ids, last status, open time and pause state persist in the local state file.
+6. The authorized user can privately send `/stop` to pause broadcasts without disconnecting. `/update` resumes broadcasts and requests a fresh snapshot. It sends one new group card for the latest live position or pending entry, even when already running. If there is no live trade or the snapshot fails, only the private chat gets a reply. No paused or closed operations are replayed.
 
 ## Setup
 
@@ -63,7 +63,7 @@ A sample systemd unit is in `systemd/trade-relay.service` (uses `EnvironmentFile
 
 ## Tests
 
-Unit tests cover card rendering, book state transitions, Telegram send-or-edit, publish routing, and private /stop /update command handling only. They do not call Binance or Telegram.
+The offline suite covers event ordering and replay, REST reconciliation, card rendering, Telegram routing and private control commands. Binance and Telegram calls are simulated.
 
 ```bash
 pytest

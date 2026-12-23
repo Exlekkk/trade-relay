@@ -16,6 +16,7 @@ STATUS_LABELS = {
     CardStatus.CLOSE_WORKING: "已挂平仓",
     CardStatus.CLOSE_AMENDED: "已改平仓",
     CardStatus.REDUCED: "已减仓",
+    CardStatus.ADDED: "已加仓",
     CardStatus.CLOSED: "已平仓",
     CardStatus.CANCELED: "已撤单",
 }
@@ -28,6 +29,7 @@ STATUS_EMOJI = {
     CardStatus.CLOSE_WORKING: "🎯",
     CardStatus.CLOSE_AMENDED: "🎯",
     CardStatus.REDUCED: "✂️",
+    CardStatus.ADDED: "➕",
 }
 
 SIDE_LABELS = {
@@ -218,6 +220,7 @@ def render_card(
 
     open_statuses = {
         CardStatus.FILLED,
+        CardStatus.ADDED,
         CardStatus.REDUCED,
         CardStatus.CLOSE_WORKING,
         CardStatus.CLOSE_AMENDED,
@@ -236,7 +239,7 @@ def render_card(
         if card.status == CardStatus.AMENDED and card.previous_planned_entry is not None:
             lines.append(escape(_line("改前", format_decimal(card.previous_planned_entry))))
 
-    if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED}:
+    if card.status in {CardStatus.CLOSE_WORKING, CardStatus.CLOSE_AMENDED, CardStatus.REDUCED, CardStatus.ADDED}:
         if card.working_close is not None:
             price = format_decimal(card.working_close)
             lines.append(escape(_line("平仓挂单", price)))
@@ -251,8 +254,10 @@ def render_card(
 
     # After price lines, before 收益 / 持仓时间 / update. Coin qty, not USDT notional.
     qty_text = format_open_qty(card.quantity, card.symbol)
+    if card.status == CardStatus.ADDED and card.added_quantity:
+        lines.append(escape(_line("本次加仓", f"+{format_open_qty(card.added_quantity, card.symbol)}")))
     if qty_text:
-        lines.append(escape(_line("开仓量", qty_text)))
+        lines.append(escape(_line("当前持仓" if card.status == CardStatus.ADDED else "开仓量", qty_text)))
 
     if card.status == CardStatus.CLOSED and closed_pnl is not None:
         lines.append(escape(_line("收益", format_realized_pnl(closed_pnl))))
@@ -276,3 +281,17 @@ def render_card(
         lines.pop()
     lines.append(escape(f"update {_when(card, display_tz)}"))
     return "\n".join(lines)
+
+
+def render_add_notice(card: TradeCardState, *, display_tz: str = "Asia/Shanghai") -> str:
+    """A separate notification; the original live card remains editable."""
+    side = SIDE_LABELS.get(card.side, card.side)
+    lines = [
+        f"➕ {card.symbol}  {side} · 已加仓",
+        "",
+        _line("本次加仓", f"+{format_open_qty(card.added_quantity, card.symbol)}"),
+        _line("当前持仓", str(format_open_qty(card.quantity, card.symbol))),
+        _line("开仓均价", format_decimal(card.filled_entry)),
+        f"update {_when(card, display_tz)}",
+    ]
+    return escape("\n".join(lines))

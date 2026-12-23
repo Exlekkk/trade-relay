@@ -25,6 +25,12 @@ class FakeSink:
         self._opened_at: dict[str, int] = {}
         self._paused = False
 
+    def reconcile_snapshot(self, live_keys: list[str]) -> None:
+        self._notice_sent.intersection_update(live_keys)
+
+    def message_id_for(self, key: str) -> int:
+        return 1  # Main card already present in routing tests.
+
     def close_notice_sent(self, key: str) -> bool:
         return key in self._notice_sent
 

@@ -5,6 +5,7 @@ State transitions (per symbol + position side):
 * working entry, no position -> 开单 (or 已改价 after an entry-price change)
 * unfilled entry canceled -> 已撤单
 * position opened / entry filled -> 已开仓
+* same-side position grows -> 已加仓
 * reduce-only / close-position LIMIT (or algo TP) working -> 已挂平仓
 * that close-limit price amended -> 已改平仓
 * position size decreased but still open, no close limit -> 已减仓
@@ -13,6 +14,8 @@ State transitions (per symbol + position side):
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import replace
 from decimal import Decimal
 from typing import Iterable, Optional
 
@@ -34,6 +37,7 @@ from trade_relay.models import (
 OPEN_POSITION_STATUSES = frozenset(
     {
         CardStatus.FILLED,
+        CardStatus.ADDED,
         CardStatus.REDUCED,
         CardStatus.CLOSE_WORKING,
         CardStatus.CLOSE_AMENDED,
@@ -60,7 +64,10 @@ class AccountBook:
         self._close_fills: dict[str, WorkingOrder] = {}
         self._realized_pnl: dict[str, Decimal] = {}
         self._opened_at: dict[str, int] = {}
-        self._last_event_time: int = 0
+        self._position_times: dict[str, int] = {}
+        self._ended_at: dict[str, int] = {}
+        # A bounded replay guard, including terminal orders that have left the book.
+        self._order_events: OrderedDict[tuple[str, int, bool], tuple[int, Decimal, bool]] = OrderedDict()
 
     def known_keys(self) -> list[str]:
         return list(self._cards)
@@ -69,22 +76,36 @@ class AccountBook:
         return self._cards.get(key)
 
     def latest_card(self) -> Optional[TradeCardState]:
-        """Return the single most recently updated card, if any.
+        """Only live operations may be resent by /update."""
+        return max(
+            (c for c in self._cards.values() if c.status not in {CardStatus.CLOSED, CardStatus.CANCELED}),
+            key=lambda c: (c.updated_event_time, c.opened_event_time, c.key),
+            default=None,
+        )
 
-        "Last operation" is the card with the highest ``updated_event_time``.
-        Ties prefer a live (non-closed, non-canceled) card, then a later
-        ``opened_event_time``, then the card key for a stable choice.
-        """
-        cards = list(self._cards.values())
-        if not cards:
-            return None
-        terminal = {CardStatus.CLOSED, CardStatus.CANCELED}
+    def _fresh_order(self, order: WorkingOrder, event_time: int, terminal: bool, *, trade: bool = False) -> bool:
+        ident = _order_store_key(order)
+        old = self._order_events.get(ident)
+        if old is not None:
+            last_time, filled, done = old
+            if done or (event_time and event_time < last_time):
+                return False
+            if order.filled_qty < filled and not terminal:
+                return False
+            if trade and filled and order.filled_qty == filled:
+                return False
+        self._order_events[ident] = (event_time, order.filled_qty, terminal)
+        self._order_events.move_to_end(ident)
+        if len(self._order_events) > 4096:
+            self._order_events.popitem(last=False)
+        return True
 
-        def _rank(card: TradeCardState) -> tuple[int, int, int, str]:
-            live = 0 if card.status in terminal else 1
-            return (card.updated_event_time, live, card.opened_event_time, card.key)
-
-        return max(cards, key=_rank)
+    def _clear_cycle(self, key: str) -> None:
+        self._entry_fills.pop(key, None)
+        self._close_fills.pop(key, None)
+        self._realized_pnl.pop(key, None)
+        self._opened_at.pop(key, None)
+        self._cards.pop(key, None)
 
     def apply_snapshot(
         self,
@@ -92,30 +113,39 @@ class AccountBook:
         positions: Iterable[Position],
         event_time: int = 0,
     ) -> list[CardChange]:
-        self.orders = {_order_store_key(o): o for o in orders}
-        self.positions = {}
-        # Keep known first-fill times across a mid-process snapshot; do not
-        # invent an open time from the snapshot clock for a pre-existing position.
-        kept_opened = dict(self._opened_at)
-        for key, card in self._cards.items():
-            if card.opened_event_time > 0 and key not in kept_opened:
-                kept_opened[key] = card.opened_event_time
-        self._entry_fills = {}
-        self._close_fills = {}
-        self._realized_pnl = {}
-        self._opened_at = kept_opened
-        for pos in positions:
-            if pos.amount != 0:
-                self.positions[(pos.symbol, pos.position_side)] = pos
-        keys = self._all_keys()
+        self.orders = {
+            _order_store_key(o): o for o in orders
+            if o.status not in TERMINAL_ORDER_STATUSES | TERMINAL_ALGO_STATUSES
+        }
+        self.positions = {(p.symbol, p.position_side): p for p in positions if p.is_open()}
+        # REST is a baseline, never a list of pending close/cancel notifications.
+        # Only keep fill time and partial PnL for a position that is still live.
+        old_cards = self._cards
+        self._cards = {}
+        self._entry_fills.clear()
+        self._close_fills.clear()
+        live_positions = {card_key(*k): p for k, p in self.positions.items()}
+        keys = set(live_positions)
+        keys.update(card_key(o.symbol, o.position_side) for o in self.orders.values()
+                    if o.is_entry() and o.order_type != "MARKET")
+        self.orders = {
+            k: o for k, o in self.orders.items() if card_key(o.symbol, o.position_side) in keys
+        }
+        for key, previous in old_cards.items():
+            pos = live_positions.get(key)
+            if pos and previous.status in OPEN_POSITION_STATUSES and (
+                previous.side == derive_trade_side(pos.amount, pos.position_side, None)
+            ):
+                self._cards[key] = previous
+            elif key in keys and pos is None and previous.status in {CardStatus.PLANNED, CardStatus.AMENDED}:
+                self._cards[key] = previous
+            elif key not in keys and previous.updated_event_time:
+                self._ended_at[key] = max(self._ended_at.get(key, 0), previous.updated_event_time)
+        self._opened_at = {k: t for k, t in self._opened_at.items() if k in self._cards and k in live_positions}
+        self._realized_pnl = {k: v for k, v in self._realized_pnl.items() if k in self._cards and k in live_positions}
         changes: list[CardChange] = []
-        for key in keys:
-            card = self._build_card(key, event_time=event_time)
-            if card is None:
-                continue
-            previous = self._cards.get(key)
-            self._cards[key] = card
-            changes.append(CardChange(key=key, reason=ChangeReason.SNAPSHOT, card=card, previous=previous))
+        for key in sorted(keys):
+            changes.extend(self._publish(key, ChangeReason.SNAPSHOT, event_time))
         return changes
 
     def apply_order_update(
@@ -128,13 +158,62 @@ class AccountBook:
         store_key = _order_store_key(order)
         previous_order = self.orders.get(store_key)
         key = card_key(order.symbol, order.position_side)
-        self._maybe_reset_cycle(key, order)
         terminal = order.status in TERMINAL_ORDER_STATUSES
-        if self._is_reducing_fill(order, execution_type):
-            self._close_fills[key] = order
+        if event_time and event_time < self._ended_at.get(key, 0):
+            return []
+        exec_type = (execution_type or order.execution_type).upper()
+        if not self._fresh_order(order, event_time, terminal, trade=exec_type == "TRADE"):
+            return []
+        is_fill = exec_type == "TRADE" or (order.status == "FILLED" and order.filled_qty > ZERO)
+        if terminal and previous_order is None and not is_fill:
+            return []
+        # A market order is not a working entry. Wait for the fill.
+        if not is_fill and order.order_type == "MARKET":
+            return []
+        previous = self._cards.get(key)
+        active = previous is not None and previous.status in OPEN_POSITION_STATUSES
+        if (is_fill and previous and previous.status == CardStatus.CLOSED
+                and event_time and event_time == previous.updated_event_time
+                and previous.filled_close is None and order.fill_price() > ZERO
+                and (previous.side, order.side) in {("LONG", "SELL"), ("SHORT", "BUY")}):
+            # The zero position arrived first. Only enrich this exact transaction
+            # in place. It can never start a new trade or another close notice.
+            pnl = previous.realized_pnl
+            if order.realized_pnl is not None:
+                pnl = (pnl or ZERO) + order.realized_pnl
+            card = replace(previous, filled_close=order.fill_price(),
+                           close_kind=order.exit_kind(), realized_pnl=pnl)
+            self._cards[key] = card
+            return [CardChange(key, ChangeReason.CLOSE_DETAILS, card, previous)]
+        if is_fill and not active and (
+            (event_time and event_time <= self._position_times.get(key, 0))
+            or order.realized_pnl
+            or (previous and previous.status == CardStatus.CLOSED and previous_order is None
+                and (previous.side, order.side) in {("LONG", "SELL"), ("SHORT", "BUY")})
+        ):
+            # An opposite-side one-way close need not have reduceOnly set.
+            # If it could also be a new trade, wait for the position event.
+            self.orders.pop(store_key, None)
+            return []
+        reducing = is_fill and self._is_reducing_fill(order, exec_type)
+        if reducing and not active:
+            self.orders.pop(store_key, None)
+            return []
+        if not active and not order.is_entry() and (previous is None or previous.status in {
+            CardStatus.CLOSED, CardStatus.CANCELED
+        }):
+            return []
+        if order.is_entry() and previous and previous.status in {CardStatus.CLOSED, CardStatus.CANCELED}:
+            self._clear_cycle(key)
+        if reducing:
             self._accumulate_realized(key, order)
-        elif (execution_type.upper() == "TRADE" or order.filled_qty > ZERO) and order.is_entry():
-            # Remember the fill so the card can show "filled" before ACCOUNT_UPDATE.
+            # If the account was updated first, the current quantity is the
+            # remainder. Comparing a fill to that remainder can invent a close.
+            if not event_time or event_time > self._position_times.get(key, 0):
+                self._close_fills[key] = order
+        elif is_fill and order.is_entry() and (order.symbol, order.position_side) not in self.positions:
+            # Bridge an initial order-first fill only. Never replace the total
+            # position with a later add order's cumulative executed quantity.
             self._entry_fills[key] = order
             self._remember_opened_at(key, event_time)
         if terminal:
@@ -145,6 +224,17 @@ class AccountBook:
         reason = self._reason_for_order(order, execution_type, previous_order)
         return self._publish(key, reason, event_time)
 
+    def awaiting_add(self, order: WorkingOrder, event_time: int) -> Position | None:
+        """Only a same-direction fill newer than the last position may need REST."""
+        key = card_key(order.symbol, order.position_side)
+        if (not order.is_entry() or order.filled_qty <= ZERO
+                or event_time <= self._position_times.get(key, 0)):
+            return None
+        pos = self.positions.get((order.symbol, order.position_side))
+        if pos is not None and (pos.amount > ZERO) == (order.side == "BUY"):
+            return pos
+        return None
+
     def apply_algo_update(
         self,
         order: WorkingOrder,
@@ -154,11 +244,20 @@ class AccountBook:
         store_key = _order_store_key(order)
         previous_order = self.orders.get(store_key)
         terminal = order.status in TERMINAL_ALGO_STATUSES
+        key = card_key(order.symbol, order.position_side)
+        if event_time and event_time < self._ended_at.get(key, 0):
+            return []
+        if not self._fresh_order(order, event_time, terminal):
+            return []
+        if terminal and previous_order is None:
+            return []
+        if key not in self._cards or self._cards[key].status in {CardStatus.CLOSED, CardStatus.CANCELED}:
+            self.orders.pop(store_key, None)
+            return []
         if terminal:
             self.orders.pop(store_key, None)
         else:
             self.orders[store_key] = order
-        key = card_key(order.symbol, order.position_side)
         if order.is_close_exit() or order.is_take_profit():
             reason = self._reason_for_close(order, previous_order, execution_type=order.execution_type)
         else:
@@ -175,51 +274,41 @@ class AccountBook:
         previous = self.positions.get(key_tuple)
         key = card_key(position.symbol, position.position_side)
         prev_card = self._cards.get(key)
-        if (
-            position.amount != 0
-            and prev_card is not None
-            and prev_card.status in {CardStatus.CLOSED, CardStatus.CANCELED}
-        ):
-            self._close_fills.pop(key, None)
-            self._realized_pnl.pop(key, None)
-            self._opened_at.pop(key, None)
-            if key not in self._entry_fills:
-                self._entry_fills.pop(key, None)
-        if position.amount == 0:
-            self.positions.pop(key_tuple, None)
-        else:
-            self.positions[key_tuple] = position
-        if position.amount != 0:
-            prev_amount = previous.amount if previous is not None else ZERO
-            if prev_amount == 0:
-                self._remember_opened_at(key, event_time)
-        reason = ChangeReason.POSITION
-        if position.amount == 0 and previous is not None and previous.amount != 0:
-            reason = ChangeReason.CLOSED
-        elif (
-            previous is not None
-            and previous.amount != 0
-            and position.amount != 0
-            and abs(position.amount) < abs(previous.amount)
-        ):
-            reason = ChangeReason.FILL
-        elif previous is not None and previous.amount == 0 and position.amount != 0:
-            reason = ChangeReason.FILL
-        elif previous is None and position.amount != 0:
-            reason = ChangeReason.FILL
-        return self._publish(key, reason, event_time)
+        if event_time:
+            if event_time < self._position_times.get(key, 0) or event_time < self._ended_at.get(key, 0):
+                return []
+            if (position.is_open() and event_time == self._ended_at.get(key)
+                    and prev_card and prev_card.status == CardStatus.CLOSED
+                    and prev_card.side == derive_trade_side(position.amount, position.position_side, None)):
+                return []
+            self._position_times[key] = event_time
 
-    def _maybe_reset_cycle(self, key: str, order: WorkingOrder) -> None:
-        prev = self._cards.get(key)
-        if prev is None or prev.status not in {CardStatus.CLOSED, CardStatus.CANCELED}:
-            return
-        if order.is_entry() or (
-            (order.execution_type.upper() == "TRADE" or order.filled_qty > ZERO) and not order.is_exit_fill()
-        ):
-            self._close_fills.pop(key, None)
+        if not position.is_open():
+            if previous is None and key not in self._entry_fills:
+                return []
+            self.positions.pop(key_tuple, None)
             self._entry_fills.pop(key, None)
-            self._realized_pnl.pop(key, None)
-            self._opened_at.pop(key, None)
+            return self._publish(key, ChangeReason.CLOSED, event_time)
+
+        if previous and (position.amount, position.entry_price) == (previous.amount, previous.entry_price):
+            return []
+        reversal = previous is not None and previous.amount * position.amount < ZERO
+        if reversal or (prev_card and prev_card.status in {CardStatus.CLOSED, CardStatus.CANCELED}):
+            self._clear_cycle(key)
+            previous = None
+        self.positions[key_tuple] = position
+        self._entry_fills.pop(key, None)
+        self._close_fills.pop(key, None)
+        if previous is None:
+            self._remember_opened_at(key, event_time)
+            reason = ChangeReason.FILL
+        elif abs(position.amount) > abs(previous.amount):
+            reason = ChangeReason.ADDED
+        elif abs(position.amount) < abs(previous.amount):
+            reason = ChangeReason.FILL
+        else:
+            reason = ChangeReason.POSITION
+        return self._publish(key, reason, event_time)
 
     def _remember_opened_at(self, key: str, event_time: int) -> None:
         """Record the first entry-fill time of the current cycle."""
@@ -304,20 +393,23 @@ class AccountBook:
             return ChangeReason.ENTRY_NEW
         return ChangeReason.POSITION
 
-    def _all_keys(self) -> set[str]:
-        keys = {card_key(o.symbol, o.position_side) for o in self.orders.values()}
-        keys.update(card_key(p.symbol, p.position_side) for p in self.positions.values())
-        keys.update(self._cards)
-        return keys
-
     def _publish(self, key: str, reason: ChangeReason, event_time: int) -> list[CardChange]:
+        previous = self._cards.get(key)
         card = self._build_card(key, event_time=event_time)
         if card is None:
             return []
-        previous = self._cards.get(key)
-        self._cards[key] = card
-        if previous is not None and previous == card and reason != ChangeReason.SNAPSHOT:
+        if reason == ChangeReason.ADDED and previous and previous.quantity and card.quantity:
+            card = replace(card, status=CardStatus.ADDED, added_quantity=card.quantity - previous.quantity)
+        if previous and replace(card, updated_event_time=previous.updated_event_time) == previous:
             return []
+        if card.status in {CardStatus.CLOSED, CardStatus.CANCELED}:
+            if not previous or previous.status in {CardStatus.CLOSED, CardStatus.CANCELED}:
+                return []
+            self._ended_at[key] = event_time
+            self.positions.pop((card.symbol, card.position_side), None)
+            self._clear_cycle(key)
+            self.orders = {k: o for k, o in self.orders.items() if not _belongs(o, card.symbol, card.position_side)}
+        self._cards[key] = card
         return [CardChange(key=key, reason=reason, card=card, previous=previous)]
 
     def _select_close(self, orders: list[WorkingOrder]) -> Optional[WorkingOrder]:
@@ -353,16 +445,8 @@ class AccountBook:
         )
 
         has_position = position is not None and position.is_open()
-        # Only start a new cycle when a new position opens after a finished card.
-        # A leftover unfilled entry still in the book must not resurrect 开单
-        # over an 已平仓 card (the next ENTRY_NEW event starts the new cycle).
-        starting_fresh = (
-            previous is not None
-            and previous.status in {CardStatus.CLOSED, CardStatus.CANCELED}
-            and has_position
-        )
-        if starting_fresh:
-            previous = None
+        if not has_position and not entries and previous is not None:
+            side = previous.side
 
         planned_entry = entries[0].display_price if entries else None
         if planned_entry == ZERO:
@@ -449,10 +533,10 @@ class AccountBook:
         pending_full_close = False
         if close_fill is not None:
             qty_covers_position = (
-                close_fill.filled_qty >= abs(amount) if has_position and amount != 0 else False
+                (close_fill.last_fill_qty or close_fill.filled_qty) >= abs(amount) if has_position else False
             )
-            pending_full_close = (not has_position) or close_fill.close_position or (
-                close_fill.status == "FILLED" and (qty_covers_position or not has_position)
+            pending_full_close = close_fill.status == "FILLED" and (
+                close_fill.close_position or qty_covers_position or not has_position
             )
         status = self._resolve_status(
             previous=previous,
@@ -465,6 +549,13 @@ class AccountBook:
             working_close=working_close,
             pending_full_close=pending_full_close,
         )
+
+        if not has_position and not pending_fill and previous and previous.status in OPEN_POSITION_STATUSES:
+            status = CardStatus.CLOSED
+        if status == CardStatus.CLOSED and previous:
+            filled_entry, quantity, notional = previous.filled_entry, previous.quantity, previous.notional
+            side = previous.side
+            stop_loss = take_profit = None
 
         has_anything = (
             has_position
@@ -497,6 +588,7 @@ class AccountBook:
             realized_pnl=realized_pnl if status == CardStatus.CLOSED else None,
             updated_event_time=event_time or (previous.updated_event_time if previous else 0),
             opened_event_time=self._opened_at.get(key, 0),
+            added_quantity=previous.added_quantity if previous and status == CardStatus.ADDED else None,
         )
 
     def _resolve_status(
@@ -518,7 +610,10 @@ class AccountBook:
         if pending_full_close:
             return CardStatus.CLOSED
 
-        if has_position or (pending_fill and not has_entry):
+        if has_position or pending_fill:
+            if (prev_status == CardStatus.ADDED and current_amount == prev_qty
+                    and previous is not None and previous.working_close == working_close):
+                return CardStatus.ADDED
             if has_close:
                 if prev_status == CardStatus.CLOSE_AMENDED:
                     return CardStatus.CLOSE_AMENDED
@@ -539,21 +634,6 @@ class AccountBook:
                 return CardStatus.REDUCED
             if prev_status == CardStatus.REDUCED and has_position:
                 return CardStatus.REDUCED
-            if pending_fill and prev_status in {
-                None,
-                CardStatus.PLANNED,
-                CardStatus.AMENDED,
-                CardStatus.FILLED,
-            }:
-                return CardStatus.FILLED
-            if has_position:
-                return CardStatus.FILLED
-            return CardStatus.FILLED
-
-        if pending_fill and prev_status in {None, CardStatus.PLANNED, CardStatus.AMENDED, CardStatus.FILLED}:
-            # A fill can arrive on the order stream before ACCOUNT_UPDATE.
-            if has_close:
-                return CardStatus.CLOSE_WORKING
             return CardStatus.FILLED
 
         if has_entry:
@@ -570,8 +650,4 @@ class AccountBook:
 
         if prev_status in {CardStatus.PLANNED, CardStatus.AMENDED, CardStatus.CANCELED}:
             return CardStatus.CANCELED
-        if prev_status in OPEN_POSITION_STATUSES or prev_status in {CardStatus.CLOSED, None}:
-            if prev_status in {CardStatus.PLANNED, CardStatus.AMENDED}:
-                return CardStatus.CANCELED
-            return CardStatus.CLOSED
         return CardStatus.CLOSED

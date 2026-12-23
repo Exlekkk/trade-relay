@@ -255,9 +255,10 @@ def parse_order_trade_update(payload: dict[str, Any]) -> Optional[tuple[WorkingO
         is_algo=False,
         execution_type=str(o.get("x", "")),
         last_fill_price=d(o.get("L")),
+        last_fill_qty=d(o.get("l")),
         realized_pnl=optional_d(o.get("rp")) if "rp" in o else None,
     )
-    event_time = int(payload.get("E") or payload.get("T") or 0)
+    event_time = int(payload.get("T") or payload.get("E") or 0)
     return order, str(o.get("x", "")), event_time
 
 
@@ -266,11 +267,14 @@ def parse_account_update_positions(payload: dict[str, Any]) -> Optional[tuple[li
     if payload.get("e") != "ACCOUNT_UPDATE":
         return None
     a = payload.get("a") or {}
+    # Margin adjustments and funding refresh position rows without a trade.
+    if a.get("m") not in (None, "ORDER"):
+        return None
     rows = a.get("P") or []
     positions: list[Position] = []
     if isinstance(rows, list):
         for item in rows:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or not item.get("s") or item.get("pa") in (None, ""):
                 continue
             positions.append(
                 Position(
@@ -281,7 +285,7 @@ def parse_account_update_positions(payload: dict[str, Any]) -> Optional[tuple[li
                     unrealized_pnl=d(item.get("up")),
                 )
             )
-    event_time = int(payload.get("E") or payload.get("T") or 0)
+    event_time = int(payload.get("T") or payload.get("E") or 0)
     return positions, event_time
 
 
@@ -311,7 +315,7 @@ def parse_algo_update(payload: dict[str, Any]) -> Optional[tuple[WorkingOrder, i
         is_algo=True,
         execution_type=str(o.get("X", "")),
     )
-    event_time = int(payload.get("E") or payload.get("T") or 0)
+    event_time = int(payload.get("T") or payload.get("E") or 0)
     return order, event_time
 
 
@@ -354,6 +358,7 @@ class UserDataWatch:
         ws_base: str = "wss://fstream.binance.com",
         on_changes: Optional[ChangeHandler] = None,
         on_snapshot: Optional[SnapshotHandler] = None,
+        stream_lock: Optional[asyncio.Lock] = None,
     ) -> None:
         self._client = client
         self._book = book
@@ -362,6 +367,9 @@ class UserDataWatch:
         self._on_snapshot = on_snapshot
         self._stop = asyncio.Event()
         self._listen_key: Optional[str] = None
+        self._stream_lock = stream_lock or asyncio.Lock()
+        self._snapshot_floor = 0
+        self._add_checks: dict[tuple[str, str], asyncio.Task] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -396,12 +404,14 @@ class UserDataWatch:
     async def _session(self) -> None:
         listen_key = await self._client.create_listen_key()
         self._listen_key = listen_key
-        await self._emit_snapshot()
         url = self._stream_url(listen_key)
         logger.info("Connecting to USD-M user data stream")
         keepalive = asyncio.create_task(self._keepalive_loop(listen_key), name="listenKey-keepalive")
         try:
             async with websockets.connect(url, ping_interval=20, ping_timeout=20, close_timeout=5) as ws:
+                # Establish the stream first so events during REST reads are buffered.
+                async with self._stream_lock:
+                    await self._emit_snapshot()
                 started = time.monotonic()
                 while not self._stop.is_set():
                     if time.monotonic() - started > WS_MAX_AGE_SECONDS:
@@ -427,30 +437,82 @@ class UserDataWatch:
                     if is_listen_key_expired(payload):
                         logger.warning("listenKey expired; reconnecting")
                         break
-                    changes = apply_user_event(self._book, payload)
-                    if changes:
-                        await _maybe_await(self._on_changes, changes)
+                    await self._dispatch(payload)
         finally:
+            checks = list(self._add_checks.values())
+            for check in checks:
+                check.cancel()
+            await asyncio.gather(*checks, return_exceptions=True)
+            self._add_checks.clear()
             keepalive.cancel()
             try:
                 await keepalive
             except asyncio.CancelledError:
                 pass
 
+    async def _dispatch(self, payload: dict[str, Any]) -> None:
+        async with self._stream_lock:
+            timestamp = int(payload.get("T") or payload.get("E") or 0)
+            if timestamp and timestamp < self._snapshot_floor:
+                return
+            parsed = parse_order_trade_update(payload)
+            if parsed is None:
+                changes = apply_user_event(self._book, payload)
+            else:
+                order, execution, timestamp = parsed
+                changes = self._book.apply_order_update(order, execution_type=execution, event_time=timestamp)
+                if execution == "TRADE":
+                    before = self._book.awaiting_add(order, timestamp)
+                    if before is not None:
+                        key = (order.symbol, order.position_side)
+                        old = self._add_checks.get(key)
+                        if old:
+                            old.cancel()
+                        self._add_checks[key] = asyncio.create_task(
+                            self._check_add(order, before, timestamp)
+                        )
+            if changes:
+                await _maybe_await(self._on_changes, changes)
+
+    async def _check_add(self, order: WorkingOrder, before: Position, timestamp: int) -> None:
+        """Recover a missing account event without adding cumulative order fills twice."""
+        key = (order.symbol, order.position_side)
+        try:
+            await asyncio.sleep(1)
+            if self._book.awaiting_add(order, timestamp) is not before:
+                return
+            positions = await self._client.position_risk()
+            async with self._stream_lock:
+                # A fresher account update, close, or resnapshot supersedes this read.
+                if self._book.awaiting_add(order, timestamp) is not before:
+                    return
+                for pos in positions:
+                    if (pos.symbol, pos.position_side) != key:
+                        continue
+                    if pos.amount * before.amount > ZERO and abs(pos.amount) > abs(before.amount):
+                        changes = self._book.apply_position(pos, event_time=timestamp)
+                        if changes:
+                            await _maybe_await(self._on_changes, changes)
+                    break
+        except Exception as exc:
+            logger.warning("Position check failed for %s: %s", key, type(exc).__name__)
+        finally:
+            if self._add_checks.get(key) is asyncio.current_task():
+                self._add_checks.pop(key, None)
+
     async def refresh_snapshot(self, *, notify: bool = True) -> None:
         """Reload open orders and positions from REST.
 
-        When ``notify`` is true (the default, used on start and reconnect),
-        snapshot card changes are emitted to the Telegram publisher. /update
-        refreshes the book without emitting, then resends only the latest
-        operation as a new group message.
+        On start and reconnect the snapshot callback reconciles local message
+        links silently. /update handles reconciliation and live resends itself.
         """
         await self._emit_snapshot(notify=notify)
 
     async def _emit_snapshot(self, *, notify: bool = True) -> None:
+        started = int(time.time() * 1000)
         orders, positions = await self._client.snapshot()
-        event_time = int(time.time() * 1000)
-        changes = self._book.apply_snapshot(orders, positions, event_time=event_time)
+        self._snapshot_floor = started
+        changes = self._book.apply_snapshot(orders, positions, event_time=started)
         if notify:
             await _maybe_await(self._on_snapshot, changes)
 
