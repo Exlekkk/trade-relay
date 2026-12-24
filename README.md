@@ -36,8 +36,24 @@ Create a **dedicated** Binance API key for this bot:
 2. The bot follows `ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE` and `ALGO_UPDATE`. Stopping the service drops the local websocket and leaves the account listenKey in place.
 3. A working entry limit creates 开单. Price changes, fills, reductions and changes to working exits update the same card (α). A leftover TP/SL or reduce-only order by itself cannot start a trade. Duplicate and stale events are ignored.
 4. A confirmed same-direction size increase updates α with 已加仓, the increase, total size and new average entry. A separate short message alerts the group. If α itself has to be sent as a new message, it serves as the alert. Each distinct confirmed increase counts separately, including partial fills. If the position event is missing after a same-direction fill, a read-only position check runs after one second. Cumulative order fills are never summed into the live size.
-5. A full close updates α and sends one close notice (β). A late fill from the same transaction can edit the close price and realized PnL in place. Finished trades are excluded from manual resends. Message ids, last status, open time and pause state persist in the local state file.
+5. A full close updates α and sends one close notice (β). The close cards use verified account history for the total closed quantity, weighted average prices and net PnL. Finished trades are excluded from manual resends. Message ids, last status, open time and pause state persist in the local state file.
 6. The authorized user can privately send `/stop` to pause broadcasts without disconnecting. `/update` resumes broadcasts and requests a fresh snapshot. It sends one new group card for the latest live position or pending entry, even when already running. If there is no live trade or the snapshot fails, only the private chat gets a reply. No paused or closed operations are replayed.
+
+## Close accounting
+
+For USDT contracts the relay matches the exchange close to one position cycle by symbol, position side, direction, time and order id when known. It counts every distinct trade id once across adds, reductions and partial fills. It reads [account trades](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Account-Trade-List) and [income](https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History) with the existing read-only key.
+
+- Net PnL = gross realized PnL on exits − actual commissions on entries and exits + signed funding + attributable clearing adjustments. No fee rate is assumed. The income feed confirms booking of the final fill. Its realized PnL and commission rows are never counted twice.
+- The first lookup has a 1.5-second budget. If history is incomplete, both cards show 待核对. When only gross PnL is known, it is labeled 毛盈亏. Up to five background retries can edit the original message ids without issuing another close notification or changing the next trade. Pausing or restarting can interrupt these retries.
+- Without a known opening time, the lookup searches up to seven days before close. An unbalanced trade history, uncertain attribution between hedge legs, or commissions in another currency can leave the net amount pending.
+
+### Check a past close locally
+
+Run the following from the installation directory with the same environment as the service. Substitute the symbol, direction (`LONG` or `SHORT`), first opening time and final closing time from position history. The default timezone is `DISPLAY_TZ`. This command prints totals locally, sends no Telegram messages and leaves the live book and saved state alone.
+
+```bash
+venv/bin/python -m trade_relay.check_close BTCUSDT LONG "2026-01-01 09:00:00" "2026-01-01 10:45:00" --timezone Asia/Shanghai
+```
 
 ## Setup
 

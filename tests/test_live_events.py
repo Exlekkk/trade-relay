@@ -38,7 +38,17 @@ def make_app(tmp_path):
                                     client=httpx.AsyncClient(transport=transport))
     app.client.snapshot = AsyncMock(return_value=([], []))
     app.client.position_risk = AsyncMock(return_value=[])
+    app.client.account_trades = AsyncMock(return_value=[])
+    app.client.income_history = AsyncMock(return_value=[])
     return app, store
+
+
+def trade(ident, t, side, qty, price, pnl="0", fee="0", ps="BOTH", oid=None):
+    return {
+        "symbol": "BTCUSDT", "time": t, "id": ident, "side": side, "positionSide": ps,
+        "orderId": oid or ident, "qty": qty, "price": price, "realizedPnl": pnl,
+        "commissionAsset": "USDT", "commission": fee,
+    }
 
 
 def messages(store):
@@ -107,6 +117,11 @@ def test_add_edits_anchor_sends_one_notice_then_closes(tmp_path, account_first, 
             assert all(v in body["text"] for v in ["已加仓", "+0.01 BTC", "0.03 BTC", "61000"])
         assert not app.telegram.close_notice_sent(key)
         assert app.telegram.opened_at_for(key) == 10
+        app.client.account_trades.return_value = [
+            trade(1, 10, side, ".02", "60000", ps=ps),
+            trade(2, 20, side, ".01", "63000", ps=ps),
+            trade(3, 30, "BUY" if sign else "SELL", ".03", "61000", ps=ps),
+        ]
         await dispatch(account("0", "0", 30, ps))
         await dispatch(account("0", "0", 31, ps))
         assert len(messages(store)) == 5
@@ -207,16 +222,26 @@ def test_temporary_edit_failure_never_falls_back_to_another_broadcast(tmp_path):
     asyncio.run(run())
 
 
-def test_flat_first_only_edits_close_details_then_reopens_fresh(tmp_path):
+def test_flat_first_only_edits_close_details_then_reopens_fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr("trade_relay.app.SETTLEMENT_RETRIES", (0,))
     async def run():
         app, store = make_app(tmp_path)
         dispatch = app.watch._dispatch
         await dispatch(account(".01", "60000", 10))
         await dispatch(account("0", "0", 20))
+        assert "待核对" in messages(store)[-1][1]["text"]
+        app.client.account_trades.return_value = [
+            trade(100, 10, "BUY", ".01", "60000"),
+            trade(101, 20, "SELL", ".01", "61000", "10"),
+        ]
+        app.client.income_history.return_value = [
+            dict(symbol="BTCUSDT", time=20, incomeType="REALIZED_PNL", tradeId="101")
+        ]
         await dispatch(account(".01", "60000", 20))  # stale same-transaction replay
         late = fill(".01", "61000", 20, 101, "SELL", pnl="10")
         await dispatch(late)
         await dispatch(late)
+        await asyncio.gather(*app._settlements)
         calls = messages(store)
         assert [m for m, _ in calls] == [
             "sendMessage", "editMessageText", "sendMessage", "editMessageText", "editMessageText"

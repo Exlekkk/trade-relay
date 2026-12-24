@@ -90,9 +90,11 @@ def fallback_realized_pnl(
 
 
 def display_realized_pnl(card: TradeCardState) -> Decimal | None:
-    """Closed-card USDT PnL: prefer accumulated exchange ``rp``, else the formula."""
+    """A live close must never fall back to partial stream PnL or a price estimate."""
     if card.status != CardStatus.CLOSED:
         return None
+    if card.ledger is not None:
+        return card.ledger.net
     if card.realized_pnl is not None:
         return card.realized_pnl
     return fallback_realized_pnl(card.side, card.filled_entry, card.filled_close, card.quantity)
@@ -246,28 +248,34 @@ def render_card(
         if card.status == CardStatus.CLOSE_AMENDED and card.previous_close is not None:
             lines.append(escape(_line("改前", format_decimal(card.previous_close))))
 
-    if card.status == CardStatus.CLOSED and card.filled_close is not None:
+    trades_pending = card.ledger is not None and card.ledger.gross is None
+    if card.status == CardStatus.CLOSED and card.filled_close is not None and not trades_pending:
         price = format_decimal(card.filled_close)
         kind = CLOSE_KIND_LABELS.get(card.close_kind or "", "")
         value = f"{price}（{kind}）" if kind else price
-        lines.append(escape(_line("平仓价", value)))
+        lines.append(escape(_line("平仓均价" if card.ledger else "平仓价", value)))
 
     # After price lines, before 收益 / 持仓时间 / update. Coin qty, not USDT notional.
     qty_text = format_open_qty(card.quantity, card.symbol)
     if card.status == CardStatus.ADDED and card.added_quantity:
         lines.append(escape(_line("本次加仓", f"+{format_open_qty(card.added_quantity, card.symbol)}")))
-    if qty_text:
-        lines.append(escape(_line("当前持仓" if card.status == CardStatus.ADDED else "开仓量", qty_text)))
+    if qty_text and not trades_pending:
+        label = "当前持仓" if card.status == CardStatus.ADDED else "开仓量"
+        lines.append(escape(_line("累计平仓" if card.ledger else label, qty_text)))
 
-    if card.status == CardStatus.CLOSED and closed_pnl is not None:
+    if card.ledger is not None:
+        if closed_pnl is None and card.ledger.gross is not None:
+            lines.append(escape(_line("毛盈亏", format_realized_pnl(card.ledger.gross))))
+        lines.append(escape(_line("净盈亏", format_realized_pnl(closed_pnl) if closed_pnl is not None else "待核对")))
+    elif card.status == CardStatus.CLOSED and closed_pnl is not None:
         lines.append(escape(_line("收益", format_realized_pnl(closed_pnl))))
 
     if card.stop_loss is not None:
         lines.append(escape(_line("止损", format_decimal(card.stop_loss))))
 
-    if show_size and card.quantity is not None:
+    if show_size and card.quantity is not None and not trades_pending:
         lines.append(escape(_line("数量", format_decimal(card.quantity))))
-    if show_notional and card.notional is not None:
+    if show_notional and card.notional is not None and not trades_pending:
         lines.append(escape(f"{_pad_label('名义价值')}{format_decimal(card.notional)} USDT"))
 
     # Holding time is only on the close-notice (β), between 收益 and update.

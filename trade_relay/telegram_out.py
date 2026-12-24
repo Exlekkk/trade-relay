@@ -235,18 +235,21 @@ class TelegramCardSink:
         """Do not move the editable card or use up the close notice."""
         return await self._send(html)
 
-    async def edit_close_details(self, key: str, main: str, notice: str) -> None:
-        """Late execution details are edit-only, even if an old message is gone."""
-        if self.last_status_for(key) != CardStatus.CLOSED.value:
-            return
-        for message_id, html in ((self.message_id_for(key), main), (self.close_notice_id_for(key), notice)):
+    async def edit_close_details(
+        self, ids: tuple[int | None, int | None], main: str, notice: str,
+    ) -> bool:
+        """Edit the original pair only. A newer trade may already own this key."""
+        ok = True
+        for message_id, html in zip(ids, (main, notice)):
             if message_id is None:
                 continue
             try:
                 await self._edit(message_id, html)
             except Exception as exc:
                 if not _is_not_modified(exc):
-                    logger.warning("Cannot enrich closed message %s for %s", message_id, key)
+                    logger.warning("Cannot enrich closed message %s", message_id)
+                    ok = False
+        return ok
 
     async def publish_close_notice(self, key: str, html: str) -> Optional[int]:
         """Send one close-notice message per cycle; no-op if already sent."""

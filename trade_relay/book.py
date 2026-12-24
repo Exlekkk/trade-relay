@@ -26,6 +26,7 @@ from trade_relay.models import (
     CardChange,
     CardStatus,
     ChangeReason,
+    CloseLedger,
     Position,
     TradeCardState,
     WorkingOrder,
@@ -63,6 +64,9 @@ class AccountBook:
         self._entry_fills: dict[str, WorkingOrder] = {}
         self._close_fills: dict[str, WorkingOrder] = {}
         self._realized_pnl: dict[str, Decimal] = {}
+        # Total observed entries (including adds after reductions). This is a
+        # lower bound after a restart, never the final accounting source.
+        self._entry_volume: dict[str, Decimal] = {}
         self._opened_at: dict[str, int] = {}
         self._position_times: dict[str, int] = {}
         self._ended_at: dict[str, int] = {}
@@ -74,6 +78,15 @@ class AccountBook:
 
     def get_card(self, key: str) -> Optional[TradeCardState]:
         return self._cards.get(key)
+
+    def record_settlement(self, original: TradeCardState, settled: TradeCardState) -> None:
+        """Do not let a delayed reconciliation replace a reopened position."""
+        if settled.ledger is None or settled.ledger.net is None:
+            return
+        current = self._cards.get(original.key)
+        if (current and current.status == CardStatus.CLOSED and current.side == original.side
+                and current.updated_event_time == original.updated_event_time):
+            self._cards[original.key] = settled
 
     def latest_card(self) -> Optional[TradeCardState]:
         """Only live operations may be resent by /update."""
@@ -101,6 +114,7 @@ class AccountBook:
         return True
 
     def _clear_cycle(self, key: str) -> None:
+        self._entry_volume.pop(key, None)
         self._entry_fills.pop(key, None)
         self._close_fills.pop(key, None)
         self._realized_pnl.pop(key, None)
@@ -143,6 +157,10 @@ class AccountBook:
                 self._ended_at[key] = max(self._ended_at.get(key, 0), previous.updated_event_time)
         self._opened_at = {k: t for k, t in self._opened_at.items() if k in self._cards and k in live_positions}
         self._realized_pnl = {k: v for k, v in self._realized_pnl.items() if k in self._cards and k in live_positions}
+        self._entry_volume = {
+            k: max(abs(pos.amount), self._entry_volume.get(k, ZERO) if k in self._cards else ZERO)
+            for k, pos in live_positions.items()
+        }
         changes: list[CardChange] = []
         for key in sorted(keys):
             changes.extend(self._publish(key, ChangeReason.SNAPSHOT, event_time))
@@ -297,6 +315,12 @@ class AccountBook:
             self._clear_cycle(key)
             previous = None
         self.positions[key_tuple] = position
+        if previous is None:
+            self._entry_volume[key] = abs(position.amount)
+        else:
+            self._entry_volume[key] = self._entry_volume.get(key, abs(previous.amount)) + max(
+                ZERO, abs(position.amount) - abs(previous.amount)
+            )
         self._entry_fills.pop(key, None)
         self._close_fills.pop(key, None)
         if previous is None:
@@ -553,7 +577,9 @@ class AccountBook:
         if not has_position and not pending_fill and previous and previous.status in OPEN_POSITION_STATUSES:
             status = CardStatus.CLOSED
         if status == CardStatus.CLOSED and previous:
-            filled_entry, quantity, notional = previous.filled_entry, previous.quantity, previous.notional
+            filled_entry = previous.filled_entry
+            quantity = self._entry_volume.get(key, previous.quantity)
+            notional = filled_entry * quantity if filled_entry and quantity else None
             side = previous.side
             stop_loss = take_profit = None
 
@@ -589,6 +615,8 @@ class AccountBook:
             updated_event_time=event_time or (previous.updated_event_time if previous else 0),
             opened_event_time=self._opened_at.get(key, 0),
             added_quantity=previous.added_quantity if previous and status == CardStatus.ADDED else None,
+            ledger=CloseLedger() if status == CardStatus.CLOSED else None,
+            close_order_id=close_fill.order_id if pending_full_close and close_fill else None,
         )
 
     def _resolve_status(

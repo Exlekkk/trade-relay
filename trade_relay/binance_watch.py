@@ -45,8 +45,8 @@ WS_MAX_AGE_SECONDS = 12 * 60 * 60
 # s symbol, c clientOrderId, S side, o type, q origQty, p price, ap avgPrice,
 # sp stopPrice, x executionType, X orderStatus, i orderId, l lastFilledQty,
 # z cumFilledQty, L lastFilledPrice, rp realizedProfit, R reduceOnly, ps positionSide,
-# cp closePosition. ``rp`` is per-trade realized profit (includes commission) and is
-# accumulated on reducing fills for the closed-card USDT figure.
+# cp closePosition. ``rp`` is a per-fill amount. Final net PnL comes from
+# account trades and income history, never this partial stream accumulator.
 #
 # Documented ACCOUNT_UPDATE ``a.P[]`` fields used here:
 # s symbol, pa positionAmt, ep entryPrice, up unrealizedPnl, ps positionSide.
@@ -122,6 +122,39 @@ class BinanceReadClient:
         if not isinstance(payload, list):
             raise BinanceReadError("openAlgoOrders did not return a list")
         return [parse_rest_algo_order(item) for item in payload if isinstance(item, dict)]
+
+    async def account_trades(self, symbol: str, start: int, end: int) -> list[dict[str, Any]]:
+        return await self._history("/fapi/v1/userTrades", symbol, start, end)
+
+    async def income_history(self, symbol: str, start: int, end: int) -> list[dict[str, Any]]:
+        return await self._history("/fapi/v1/income", symbol, start, end)
+
+    async def _history(self, path: str, symbol: str, start: int, end: int) -> list[dict[str, Any]]:
+        """Read inclusive windows. Never accept a full, possibly truncated page."""
+        if not 0 <= start <= end or end - start > 89 * 86_400_000:
+            raise BinanceReadError("Invalid or unsupported settlement window")
+        result = []
+        week = 7 * 86_400_000
+        windows = [(t, min(end, t + week - 1)) for t in range(start, end + 1, week)]
+        requests = 0
+        while windows:
+            left, right = windows.pop()
+            requests += 1
+            if requests > 32:
+                raise BinanceReadError("Settlement history too large")
+            rows = await self._request("GET", path, signed=True, params={
+                "symbol": symbol, "startTime": left, "endTime": right, "limit": 1000,
+            })
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise BinanceReadError("Malformed settlement history")
+            if len(rows) >= 1000:
+                if left == right:
+                    raise BinanceReadError("Ambiguous page at a single timestamp")
+                middle = (left + right) // 2
+                windows.extend(((left, middle), (middle + 1, right)))
+            else:
+                result.extend(rows)
+        return result
 
     async def snapshot(self) -> tuple[list[WorkingOrder], list[Position]]:
         """Open orders + open algo orders + non-zero positions."""

@@ -85,6 +85,8 @@ def test_defaults_and_required_load(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 def test_read_client_has_no_trading_methods() -> None:
     allowed = {
         "aclose",
+        "account_trades",
+        "income_history",
         "create_listen_key",
         "keepalive_listen_key",
         "open_algo_orders",

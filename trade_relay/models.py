@@ -245,6 +245,22 @@ class Position:
         return self.amount != 0
 
 
+@dataclass(frozen=True)
+class CloseLedger:
+    """Amounts in USDT. None means the exchange detail isn't verified yet."""
+
+    gross: Optional[Decimal] = None
+    commission: Optional[Decimal] = None
+    funding: Optional[Decimal] = None
+    clearing: Optional[Decimal] = None
+
+    @property
+    def net(self) -> Optional[Decimal]:
+        if self.gross is None or self.commission is None or self.funding is None or self.clearing is None:
+            return None
+        return self.gross - self.commission + self.funding + self.clearing
+
+
 @dataclass
 class TradeCardState:
     key: str
@@ -267,6 +283,8 @@ class TradeCardState:
     updated_event_time: int = 0
     opened_event_time: int = 0
     added_quantity: Optional[Decimal] = None
+    ledger: Optional[CloseLedger] = None
+    close_order_id: Optional[int] = None
 
     def with_status(self, status: CardStatus) -> "TradeCardState":
         return replace(self, status=status)

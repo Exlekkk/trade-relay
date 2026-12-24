@@ -14,9 +14,11 @@ from trade_relay.book import AccountBook, CardChange
 from trade_relay.card import render_add_notice, render_card
 from trade_relay.config import Config, ConfigError, load_config
 from trade_relay.models import CardStatus, ChangeReason, TradeCardState
+from trade_relay.settlement import reconcile_close
 from trade_relay.telegram_out import TelegramCardSink
 
 logger = logging.getLogger(__name__)
+SETTLEMENT_RETRIES = (1, 3, 8, 20, 45)
 
 
 class TradeRelayApp:
@@ -35,6 +37,7 @@ class TradeRelayApp:
             control_user_id=config.telegram_control_user_id,
         )
         self._stream_lock = asyncio.Lock()
+        self._settlements: set[asyncio.Task] = set()
         self.watch = UserDataWatch(
             self.client,
             self.book,
@@ -57,6 +60,9 @@ class TradeRelayApp:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(watch_task, poll_task, return_exceptions=True)
+            for task in self._settlements:
+                task.cancel()
+            await asyncio.gather(*self._settlements, return_exceptions=True)
             await self.telegram.aclose()
             await self.client.aclose()
 
@@ -121,10 +127,20 @@ class TradeRelayApp:
 
     async def _route(self, change: CardChange) -> None:
         if change.reason == ChangeReason.CLOSE_DETAILS:
+            # A late stream fill cannot override a REST settlement. Pending
+            # closes already have an edit-only retry for their original ids.
+            return
+        if change.card.ledger is not None:
             card = self._with_open_time(change.card)
-            await self.telegram.edit_close_details(
-                card.key, self._render(card), self._render(card, closed_notice=True)
-            )
+            settled = await self._read_close(card, timeout=1.5)
+            self.book.record_settlement(card, settled)
+            await self._publish(settled)
+            if settled.ledger.net is None:
+                ids = (self.telegram.message_id_for(card.key), self.telegram.close_notice_id_for(card.key))
+                if any(ids):
+                    task = asyncio.create_task(self._retry_close(card, ids), name="settle-close")
+                    self._settlements.add(task)
+                    task.add_done_callback(self._settlements.discard)
             return
         if change.reason == ChangeReason.ADDED:
             # When there is no anchor (e.g. a silent cold start), publishing
@@ -140,6 +156,38 @@ class TradeRelayApp:
                     logger.exception("Failed to send addition notice %s", change.key)
             return
         await self._publish(change.card)
+
+    async def _read_close(self, card: TradeCardState, *, timeout: float) -> TradeCardState:
+        try:
+            return await asyncio.wait_for(reconcile_close(self.client, card), timeout=timeout)
+        except Exception as exc:
+            # No signed URLs, account data or credentials in log messages.
+            logger.warning("Close pending %s (%s)", card.key, type(exc).__name__)
+            return card
+
+    async def _retry_close(
+        self, card: TradeCardState, ids: tuple[int | None, int | None],
+    ) -> None:
+        confirmed = None
+        for delay in SETTLEMENT_RETRIES:
+            await asyncio.sleep(delay)
+            if self.telegram.is_paused():
+                return
+            if confirmed is None:
+                candidate = await self._read_close(card, timeout=10)
+                if candidate.ledger.net is None:
+                    continue
+                confirmed = candidate
+            async with self._stream_lock:
+                if self.telegram.is_paused():
+                    return
+                self.book.record_settlement(card, confirmed)
+                if await self.telegram.edit_close_details(
+                    ids, self._render(confirmed), self._render(confirmed, closed_notice=True)
+                ):
+                    logger.info("Close reconciled %s", card.key)
+                    return
+        logger.warning("Unresolved close %s at %d", card.key, card.updated_event_time)
 
     def _with_open_time(self, card: TradeCardState) -> TradeCardState:
         opened = card.opened_event_time
@@ -216,6 +264,7 @@ def main(argv: list[str] | None = None) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     try:
         config = load_config(args.env_file)
