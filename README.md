@@ -10,7 +10,7 @@ Friends read the card and place their own orders. This is a **signal broadcast**
 
 - Watch a leader account with a **read-only** Binance API key
 - Track working orders (new / amend / cancel), fills and position changes, reduce-only close limits, and TP/SL (including algo / conditional orders)
-- Keep one editable Telegram card per trade, with separate notifications for confirmed additions and the final close
+- Keep additions on one editable Telegram card per trade, with a separate notification for the final close
 - After 已撤单 or 已平仓, the next trade on the same symbol and side starts a new Telegram message
 
 **Is not**
@@ -35,7 +35,7 @@ Create a **dedicated** Binance API key for this bot:
 1. On start and reconnect the bot opens the USD-M user stream and takes a **silent** REST snapshot. Live positions and working entries form the baseline. Old message links for inactive trades are detached locally. Group history is left intact.
 2. The bot follows `ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE` and `ALGO_UPDATE`. Stopping the service drops the local websocket and leaves the account listenKey in place.
 3. A working entry limit creates 开单. Price changes, fills, reductions and changes to working exits update the same card (α). A leftover TP/SL or reduce-only order by itself cannot start a trade. Duplicate and stale events are ignored.
-4. A confirmed same-direction size increase updates α with 已加仓, the increase, total size and new average entry. A separate short message alerts the group. If α itself has to be sent as a new message, it serves as the alert. Each distinct confirmed increase counts separately, including partial fills. If the position event is missing after a same-direction fill, a read-only position check runs after one second. Cumulative order fills are never summed into the live size.
+4. A confirmed same-direction increase edits α in place. No separate addition messages are sent. A missing card is created once. The main card shows current size and average entry, with BTC average entries displayed to two decimals. Calculations keep the original precision. Each confirmed size increase counts once, including partial fills. After multiple additions, α lists the total added, count, and up to ten recent timestamps and quantities. This history stays on α through reductions and the final close. β remains a separate close summary. Only live addition history is cached in the local state file. After restart, restoration requires a matching symbol, position side, signed size and exchange update timestamp. If the position event is missing after a same-direction fill, a read-only position check runs after one second. Cumulative order fills are never summed into the live size.
 5. A full close updates α and sends one close notice (β). The close cards use verified account history for the total closed quantity, weighted average prices and net PnL. Finished trades are excluded from manual resends. Message ids, last status, open time and pause state persist in the local state file.
 6. The authorized user can privately send `/stop` to pause broadcasts without disconnecting. `/update` resumes broadcasts and requests a fresh snapshot. It sends one new group card for the latest live position or pending entry, even when already running. If there is no live trade or the snapshot fails, only the private chat gets a reply. No paused or closed operations are replayed.
 

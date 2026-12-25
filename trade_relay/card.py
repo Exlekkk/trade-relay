@@ -54,11 +54,11 @@ def _tz(name: str) -> ZoneInfo:
         return ZoneInfo("Asia/Shanghai")
 
 
-def _when(card: TradeCardState, tz_name: str) -> str:
+def _when(timestamp: int, tz_name: str) -> str:
     tz = _tz(tz_name)
-    if card.updated_event_time and card.updated_event_time > 0:
+    if timestamp > 0:
         # Binance event times are milliseconds since epoch.
-        ts = card.updated_event_time / 1000
+        ts = timestamp / 1000
         dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(tz)
     else:
         dt = datetime.now(tz)
@@ -147,6 +147,12 @@ def base_asset(symbol: str) -> str:
     return raw
 
 
+def _entry_price(card: TradeCardState) -> str:
+    if base_asset(card.symbol) == "BTC" and card.filled_entry is not None:
+        return format(card.filled_entry.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+    return format_decimal(card.filled_entry)
+
+
 def format_open_qty(quantity: Decimal | None, symbol: str) -> str | None:
     """Format coin quantity with a base-asset unit; None if quantity is missing."""
     if quantity is None:
@@ -230,14 +236,14 @@ def render_card(
     }
     if card.status in open_statuses:
         if card.filled_entry is not None:
-            lines.append(escape(_line("开仓均价", format_decimal(card.filled_entry))))
+            lines.append(escape(_line("开仓均价", _entry_price(card))))
         elif card.planned_entry is not None:
             lines.append(escape(_line("挂单开仓", format_decimal(card.planned_entry))))
     else:
         if card.planned_entry is not None:
             lines.append(escape(_line("挂单开仓", format_decimal(card.planned_entry))))
         elif card.filled_entry is not None:
-            lines.append(escape(_line("开仓均价", format_decimal(card.filled_entry))))
+            lines.append(escape(_line("开仓均价", _entry_price(card))))
         if card.status == CardStatus.AMENDED and card.previous_planned_entry is not None:
             lines.append(escape(_line("改前", format_decimal(card.previous_planned_entry))))
 
@@ -257,11 +263,23 @@ def render_card(
 
     # After price lines, before 收益 / 持仓时间 / update. Coin qty, not USDT notional.
     qty_text = format_open_qty(card.quantity, card.symbol)
-    if card.status == CardStatus.ADDED and card.added_quantity:
-        lines.append(escape(_line("本次加仓", f"+{format_open_qty(card.added_quantity, card.symbol)}")))
+    history = card.additions
     if qty_text and not trades_pending:
-        label = "当前持仓" if card.status == CardStatus.ADDED else "开仓量"
+        label = "当前持仓" if history.count or card.status == CardStatus.ADDED else "开仓量"
         lines.append(escape(_line("累计平仓" if card.ledger else label, qty_text)))
+
+    # α keeps the history even when the status changes. β stays a close summary.
+    if history.count and not closed_notice:
+        if history.count > 1:
+            total = format_open_qty(history.total, card.symbol)
+            suffix = f"（{history.count}次）"
+            if history.count > len(history.recent):
+                suffix = f"（{history.count}次，仅列最近{len(history.recent)}次）"
+            lines.append(escape(_line("累计加仓", f"+{total}{suffix}")))
+        for timestamp, amount in history.recent:
+            when = _when(timestamp, display_tz) if timestamp else ""
+            label = "加仓  " if history.count == 1 else ""
+            lines.append(escape(f"{label}{when}  +{format_open_qty(amount, card.symbol)}"))
 
     if card.ledger is not None:
         if closed_pnl is None and card.ledger.gross is not None:
@@ -287,19 +305,5 @@ def render_card(
     # Drop a trailing blank line when the body has no price rows.
     if lines[-1] == "":
         lines.pop()
-    lines.append(escape(f"update {_when(card, display_tz)}"))
+    lines.append(escape(f"update {_when(card.updated_event_time, display_tz)}"))
     return "\n".join(lines)
-
-
-def render_add_notice(card: TradeCardState, *, display_tz: str = "Asia/Shanghai") -> str:
-    """A separate notification; the original live card remains editable."""
-    side = SIDE_LABELS.get(card.side, card.side)
-    lines = [
-        f"➕ {card.symbol}  {side} · 已加仓",
-        "",
-        _line("本次加仓", f"+{format_open_qty(card.added_quantity, card.symbol)}"),
-        _line("当前持仓", str(format_open_qty(card.quantity, card.symbol))),
-        _line("开仓均价", format_decimal(card.filled_entry)),
-        f"update {_when(card, display_tz)}",
-    ]
-    return escape("\n".join(lines))

@@ -237,6 +237,7 @@ def parse_rest_position(item: dict[str, Any]) -> Position:
         entry_price=d(item.get("entryPrice")),
         unrealized_pnl=d(item.get("unRealizedProfit")),
         notional=d(item.get("notional")),
+        update_time=int(item.get("updateTime") or 0),
     )
 
 
@@ -304,6 +305,7 @@ def parse_account_update_positions(payload: dict[str, Any]) -> Optional[tuple[li
     if a.get("m") not in (None, "ORDER"):
         return None
     rows = a.get("P") or []
+    event_time = int(payload.get("T") or payload.get("E") or 0)
     positions: list[Position] = []
     if isinstance(rows, list):
         for item in rows:
@@ -316,9 +318,9 @@ def parse_account_update_positions(payload: dict[str, Any]) -> Optional[tuple[li
                     amount=d(item.get("pa")),
                     entry_price=d(item.get("ep")),
                     unrealized_pnl=d(item.get("up")),
+                    update_time=event_time,
                 )
             )
-    event_time = int(payload.get("T") or payload.get("E") or 0)
     return positions, event_time
 
 

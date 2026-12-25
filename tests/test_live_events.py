@@ -97,7 +97,7 @@ def test_cleanup_after_cancellation_and_close_is_silent():
 
 @pytest.mark.parametrize("account_first", [True, False])
 @pytest.mark.parametrize("ps,side,sign", [("LONG", "BUY", ""), ("SHORT", "SELL", "-"), ("BOTH", "SELL", "-")])
-def test_add_edits_anchor_sends_one_notice_then_closes(tmp_path, account_first, ps, side, sign):
+def test_add_only_edits_anchor_then_sends_one_close(tmp_path, account_first, ps, side, sign):
     async def run():
         app, store = make_app(tmp_path)
         dispatch = app.watch._dispatch
@@ -111,7 +111,7 @@ def test_add_edits_anchor_sends_one_notice_then_closes(tmp_path, account_first, 
         await dispatch(account(sign + ".03", "61000", 22, ps, "FUNDING_FEE"))
         key = "BTCUSDT:" + ps
         calls = messages(store)
-        assert [m for m, _ in calls] == ["sendMessage", "editMessageText", "sendMessage"]
+        assert [m for m, _ in calls] == ["sendMessage", "editMessageText"]
         assert app.telegram.message_id_for(key) == 100
         for _, body in calls[1:]:
             assert all(v in body["text"] for v in ["已加仓", "+0.01 BTC", "0.03 BTC", "61000"])
@@ -124,17 +124,17 @@ def test_add_edits_anchor_sends_one_notice_then_closes(tmp_path, account_first, 
         ]
         await dispatch(account("0", "0", 30, ps))
         await dispatch(account("0", "0", 31, ps))
-        assert len(messages(store)) == 5
+        assert len(messages(store)) == 4
         assert messages(store)[-2][1]["message_id"] == 100
         assert "已平仓" in messages(store)[-1][1]["text"]
         assert "0.03 BTC" in messages(store)[-1][1]["text"]
         assert app.telegram.close_notice_sent(key)
         await app.watch.refresh_snapshot()
         await app.watch.refresh_snapshot()
-        assert len(messages(store)) == 5
+        assert len(messages(store)) == 4
         await app.handle_control_command("update", 42)
         assert messages(store)[-1][1]["chat_id"] == 42
-        assert len(messages(store)) == 6
+        assert len(messages(store)) == 5
         await app.telegram._client.aclose()
 
     asyncio.run(run())
@@ -202,10 +202,11 @@ def test_rest_recovers_only_confirmed_add_when_position_event_missing(tmp_path):
         app.client.position_risk.return_value = [_position(".02", "61")]
         await app.watch._dispatch(fill(".01", "62", 20, 1))
         await asyncio.gather(*app.watch._add_checks.values())
-        assert len(messages(store)) == 3
-        assert "+0.01 BTC" in messages(store)[2][1]["text"]
+        assert len(messages(store)) == 2
+        assert messages(store)[1][0] == "editMessageText"
+        assert "+0.01 BTC" in messages(store)[1][1]["text"]
         await app.watch._dispatch(account(".02", "61", 20))
-        assert len(messages(store)) == 3
+        assert len(messages(store)) == 2
         await app.telegram._client.aclose()
     asyncio.run(run())
 
@@ -279,16 +280,17 @@ def test_restart_with_live_position_is_silent_then_single_close(tmp_path):
     asyncio.run(run())
 
 
-def test_failed_edit_does_not_suppress_real_add_notice(tmp_path):
+def test_failed_edit_never_sends_a_separate_add_notice(tmp_path):
     async def run():
         app, store = make_app(tmp_path)
         await app.watch._dispatch(account(".01", "60", 1))
         app.telegram._edit = AsyncMock(side_effect=TelegramError("temporary failure"))
         await app.watch._dispatch(account(".03", "61", 2))
         await app.watch._dispatch(account(".03", "61", 2))
-        assert len(messages(store)) == 2
-        assert "+0.02 BTC" in messages(store)[1][1]["text"]
+        assert len(messages(store)) == 1
         assert app.telegram.message_id_for("BTCUSDT:BOTH") == 100
+        assert app.telegram._edit.call_args.args[0] == 100
+        assert "+0.02 BTC" in app.telegram._edit.call_args.args[1]
         await app.telegram._client.aclose()
     asyncio.run(run())
 

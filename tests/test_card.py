@@ -104,7 +104,7 @@ def test_filled_card_shows_average_entry() -> None:
     assert text == (
         f"{_title('✅ BTCUSDT  做多 · 已开仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "开仓量    0.01 BTC\n"
         "update 11-27 13:40"
     )
@@ -125,7 +125,7 @@ def test_close_working_and_amended_and_closed_labels() -> None:
     assert hanging == (
         f"{_title('🎯 BTCUSDT  做多 · 已挂平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓挂单  62367.7\n"
         "开仓量    0.01 BTC\n"
         "update 11-27 13:25"
@@ -143,7 +143,7 @@ def test_close_working_and_amended_and_closed_labels() -> None:
     assert amended == (
         f"{_title('🎯 BTCUSDT  做多 · 已改平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓挂单  62500\n"
         "改前      62367.7\n"
         "开仓量    0.01 BTC\n"
@@ -161,7 +161,7 @@ def test_close_working_and_amended_and_closed_labels() -> None:
     assert reduced == (
         f"{_title('✂️ BTCUSDT  做多 · 已减仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓挂单  62367.7\n"
         "开仓量    0.01 BTC\n"
         "update 11-27 13:25"
@@ -193,7 +193,7 @@ def test_closed_prefers_exchange_realized_pnl() -> None:
     assert text == (
         f"{_title('📈 BTCUSDT  做多 · 已平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    62367.7（限价）\n"
         "开仓量    0.01 BTC\n"
         "收益      +67.16 USDT\n"
@@ -216,7 +216,7 @@ def test_closed_fallback_formula_when_rp_missing() -> None:
     assert long_loss == (
         f"{_title('📉 BTCUSDT  做多 · 已平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    61280（市价）\n"
         "开仓量    0.01 BTC\n"
         "收益      -4.16 USDT\n"
@@ -238,7 +238,7 @@ def test_closed_fallback_formula_when_rp_missing() -> None:
     assert short_loss == (
         f"{_title('📉 BTCUSDT  做空 · 已平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    62367.7（市价）\n"
         "开仓量    0.01 BTC\n"
         "收益      -6.72 USDT\n"
@@ -259,7 +259,7 @@ def test_closed_flat_uses_neutral_emoji() -> None:
     assert text == (
         f"{_title('➖ BTCUSDT  做多 · 已平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    61696.1（限价）\n"
         "开仓量    0.01 BTC\n"
         "收益      +0.00 USDT\n"
@@ -281,7 +281,7 @@ def test_closed_omits_price_and_pnl_when_unknown() -> None:
     assert text == (
         f"{_title('➖ BTCUSDT  做多 · 已平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "update 11-27 13:25"
     )
     assert "平仓价" not in text
@@ -347,7 +347,7 @@ def test_short_working_close_omits_pnl() -> None:
     assert hanging == (
         f"{_title('🎯 BTCUSDT  做空 · 已挂平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓挂单  61280\n"
         "开仓量    0.01 BTC\n"
         "update 11-27 13:25"
@@ -432,7 +432,7 @@ def test_closed_notice_uses_brighter_emoji_and_same_tag() -> None:
     assert profit == (
         f"{_title('🟢 BTCUSDT  做多 · 已平仓', notice=True)}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    62367.7（限价）\n"
         "开仓量    0.01 BTC\n"
         "收益      +67.16 USDT\n"
@@ -452,7 +452,7 @@ def test_closed_notice_uses_brighter_emoji_and_same_tag() -> None:
     assert loss == (
         f"{_title('🔴 BTCUSDT  做多 · 已平仓', notice=True)}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    61280（市价）\n"
         "开仓量    0.01 BTC\n"
         "收益      -4.16 USDT\n"
@@ -507,7 +507,7 @@ def test_hold_duration_only_on_close_notice() -> None:
     assert main == (
         f"{_title('📈 BTCUSDT  做多 · 已平仓')}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    62367.7（限价）\n"
         "开仓量    0.01 BTC\n"
         "收益      +67.16 USDT\n"
@@ -519,7 +519,7 @@ def test_hold_duration_only_on_close_notice() -> None:
     assert notice == (
         f"{_title('🟢 BTCUSDT  做多 · 已平仓', notice=True)}\n"
         "\n"
-        "开仓均价  61696.1\n"
+        "开仓均价  61696.10\n"
         "平仓价    62367.7（限价）\n"
         "开仓量    0.01 BTC\n"
         "收益      +67.16 USDT\n"

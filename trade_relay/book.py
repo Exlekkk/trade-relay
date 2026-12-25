@@ -23,6 +23,7 @@ from trade_relay.models import (
     TERMINAL_ALGO_STATUSES,
     TERMINAL_ORDER_STATUSES,
     ZERO,
+    AddHistory,
     CardChange,
     CardStatus,
     ChangeReason,
@@ -58,6 +59,7 @@ class AccountBook:
     """Applies official USD-M snapshots and user-data events to card state."""
 
     def __init__(self) -> None:
+        self.track_additions = True
         self.orders: dict[tuple[str, int, bool], WorkingOrder] = {}
         self.positions: dict[tuple[str, str], Position] = {}
         self._cards: dict[str, TradeCardState] = {}
@@ -422,8 +424,10 @@ class AccountBook:
         card = self._build_card(key, event_time=event_time)
         if card is None:
             return []
-        if reason == ChangeReason.ADDED and previous and previous.quantity and card.quantity:
-            card = replace(card, status=CardStatus.ADDED, added_quantity=card.quantity - previous.quantity)
+        if reason == ChangeReason.ADDED and self.track_additions and previous and previous.quantity and card.quantity:
+            delta = card.quantity - previous.quantity
+            card = replace(card, status=CardStatus.ADDED, added_quantity=delta,
+                           additions=previous.additions.append(event_time, delta))
         if previous and replace(card, updated_event_time=previous.updated_event_time) == previous:
             return []
         if card.status in {CardStatus.CLOSED, CardStatus.CANCELED}:
@@ -615,6 +619,7 @@ class AccountBook:
             updated_event_time=event_time or (previous.updated_event_time if previous else 0),
             opened_event_time=self._opened_at.get(key, 0),
             added_quantity=previous.added_quantity if previous and status == CardStatus.ADDED else None,
+            additions=previous.additions if previous and not pre_fill else AddHistory(),
             ledger=CloseLedger() if status == CardStatus.CLOSED else None,
             close_order_id=close_fill.order_id if pending_full_close and close_fill else None,
         )
