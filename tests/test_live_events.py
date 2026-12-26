@@ -114,7 +114,8 @@ def test_add_only_edits_anchor_then_sends_one_close(tmp_path, account_first, ps,
         assert [m for m, _ in calls] == ["sendMessage", "editMessageText"]
         assert app.telegram.message_id_for(key) == 100
         for _, body in calls[1:]:
-            assert all(v in body["text"] for v in ["已加仓", "+0.01 BTC", "0.03 BTC", "61000"])
+            assert all(v in body["text"] for v in ["已加仓", "当前持仓  0.03 BTC", "61000.00"])
+            assert "+0.01 BTC" not in body["text"]
         assert not app.telegram.close_notice_sent(key)
         assert app.telegram.opened_at_for(key) == 10
         app.client.account_trades.return_value = [
@@ -144,6 +145,7 @@ def test_existing_close_limit_and_reduction_do_not_hide_add():
     book = AccountBook()
     book.apply_snapshot([_close_limit("72"), _sl("58")], [_position(".03", "62")])
     book.apply_position(_position(".01", "62"), event_time=10)
+    apply_user_event(book, fill(".01", "60", 20, 42))
     change = book.apply_position(_position(".02", "61"), event_time=20)[0]
     assert change.reason == ChangeReason.ADDED
     assert change.card.added_quantity == Decimal(".01")
@@ -204,7 +206,8 @@ def test_rest_recovers_only_confirmed_add_when_position_event_missing(tmp_path):
         await asyncio.gather(*app.watch._add_checks.values())
         assert len(messages(store)) == 2
         assert messages(store)[1][0] == "editMessageText"
-        assert "+0.01 BTC" in messages(store)[1][1]["text"]
+        assert "已加仓" in messages(store)[1][1]["text"]
+        assert "当前持仓  0.02 BTC" in messages(store)[1][1]["text"]
         await app.watch._dispatch(account(".02", "61", 20))
         assert len(messages(store)) == 2
         await app.telegram._client.aclose()
@@ -285,12 +288,13 @@ def test_failed_edit_never_sends_a_separate_add_notice(tmp_path):
         app, store = make_app(tmp_path)
         await app.watch._dispatch(account(".01", "60", 1))
         app.telegram._edit = AsyncMock(side_effect=TelegramError("temporary failure"))
+        await app.watch._dispatch(fill(".02", "61", 2, 12))
         await app.watch._dispatch(account(".03", "61", 2))
         await app.watch._dispatch(account(".03", "61", 2))
         assert len(messages(store)) == 1
         assert app.telegram.message_id_for("BTCUSDT:BOTH") == 100
         assert app.telegram._edit.call_args.args[0] == 100
-        assert "+0.02 BTC" in app.telegram._edit.call_args.args[1]
+        assert "当前持仓  0.03 BTC" in app.telegram._edit.call_args.args[1]
         await app.telegram._client.aclose()
     asyncio.run(run())
 
@@ -300,9 +304,10 @@ def test_deleted_main_card_replaced_only_once_by_add(tmp_path):
         app, store = make_app(tmp_path)
         await app.watch._dispatch(account(".01", "60", 1))
         app.telegram._edit = AsyncMock(side_effect=TelegramError("message to edit not found"))
+        await app.watch._dispatch(fill(".02", "61", 2, 12))
         await app.watch._dispatch(account(".03", "61", 2))
         assert len(messages(store)) == 2
-        assert "+0.02 BTC" in messages(store)[1][1]["text"]
+        assert "当前持仓  0.03 BTC" in messages(store)[1][1]["text"]
         assert app.telegram.message_id_for("BTCUSDT:BOTH") == 101
         await app.telegram._client.aclose()
     asyncio.run(run())

@@ -263,23 +263,9 @@ def render_card(
 
     # After price lines, before 收益 / 持仓时间 / update. Coin qty, not USDT notional.
     qty_text = format_open_qty(card.quantity, card.symbol)
-    history = card.additions
     if qty_text and not trades_pending:
-        label = "当前持仓" if history.count or card.status == CardStatus.ADDED else "开仓量"
+        label = "当前持仓" if card.status == CardStatus.ADDED else "开仓量"
         lines.append(escape(_line("累计平仓" if card.ledger else label, qty_text)))
-
-    # α keeps the history even when the status changes. β stays a close summary.
-    if history.count and not closed_notice:
-        if history.count > 1:
-            total = format_open_qty(history.total, card.symbol)
-            suffix = f"（{history.count}次）"
-            if history.count > len(history.recent):
-                suffix = f"（{history.count}次，仅列最近{len(history.recent)}次）"
-            lines.append(escape(_line("累计加仓", f"+{total}{suffix}")))
-        for timestamp, amount in history.recent:
-            when = _when(timestamp, display_tz) if timestamp else ""
-            label = "加仓  " if history.count == 1 else ""
-            lines.append(escape(f"{label}{when}  +{format_open_qty(amount, card.symbol)}"))
 
     if card.ledger is not None:
         if closed_pnl is None and card.ledger.gross is not None:

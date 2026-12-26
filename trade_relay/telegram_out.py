@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -12,7 +11,7 @@ import asyncio
 
 import httpx
 
-from trade_relay.models import MAX_ADD_ROWS, AddHistory, CardStatus, LocalRelayState, Position
+from trade_relay.models import CardStatus, LocalRelayState
 from trade_relay.telegram_commands import extract_control_command
 
 logger = logging.getLogger(__name__)
@@ -87,41 +86,11 @@ class TelegramCardSink:
     def is_paused(self) -> bool:
         return bool(self._state.paused)
 
-    def remember_additions(self, key: str, position: Position, history: AddHistory) -> None:
-        if not position.update_time:
-            return
-        record = {
-            "at": position.update_time, "amount": str(position.amount),
-            "count": history.count, "total": str(history.total),
-            "recent": [[ts, str(qty)] for ts, qty in history.recent],
-        }
-        if self._state.additions.get(key) != record:
-            self._state.additions[key] = record
-            self._save_state()
-
-    def additions_for(self, key: str, position: Position) -> AddHistory:
-        """A key alone cannot distinguish a reopened position after downtime."""
-        record = self._state.additions.get(key)
-        if not isinstance(record, dict) or not position.update_time or record.get("at") != position.update_time:
-            return AddHistory()
-        try:
-            if Decimal(record["amount"]) != position.amount:
-                return AddHistory()
-            rows = tuple((int(ts), Decimal(qty)) for ts, qty in record["recent"])
-            total, count = Decimal(record["total"]), int(record["count"])
-            if (0 < len(rows) <= MAX_ADD_ROWS and count >= len(rows)
-                    and all(0 < ts <= position.update_time and q.is_finite() and q > 0 for ts, q in rows)
-                    and total.is_finite() and total >= sum(q for _, q in rows)):
-                return AddHistory(count, total, rows)
-        except (KeyError, TypeError, ValueError, InvalidOperation):
-            pass
-        return AddHistory()
-
     def reconcile_snapshot(self, live_keys: list[str]) -> None:
         """Detach stale message ids without editing or deleting group history."""
         keep = set(live_keys)
         known = (set(self._state.message_ids) | set(self._state.opened_at)
-                 | set(self._state.close_notice_ids) | set(self._state.last_statuses) | set(self._state.additions))
+                 | set(self._state.close_notice_ids) | set(self._state.last_statuses))
         stale = {key for key in known if key not in keep or self.last_status_for(key) in TERMINAL_CARD_STATUSES}
         for key in stale:
             self._begin_new_cycle(key)
@@ -212,7 +181,6 @@ class TelegramCardSink:
         self._prepared_new_cycles.add(key)
 
     def _begin_new_cycle(self, key: str) -> None:
-        self._state.additions.pop(key, None)
         self._state.message_ids.pop(key, None)
         self._state.close_notice_ids.pop(key, None)
         self._state.opened_at.pop(key, None)
@@ -222,8 +190,10 @@ class TelegramCardSink:
         key: str,
         html: str,
         status: Union[CardStatus, str, None] = None,
-    ) -> int:
-        """Edit the existing card for ``key``, or send a new message."""
+        *,
+        edit_only: bool = False,
+    ) -> int | None:
+        """Edit the existing card for ``key``, or send a new message when allowed."""
         status_value = _status_value(status)
         self._prepare_cycle(key, status_value)
         existing = self._state.message_ids.get(key)
@@ -240,7 +210,9 @@ class TelegramCardSink:
                 # into a fresh broadcast of a historical operation.
                 if "message to edit not found" not in str(exc).lower() or status_value in TERMINAL_CARD_STATUSES:
                     raise
-                logger.warning("Missing live message for %s (id=%s), replacing it", key, existing)
+                logger.warning("Missing live message for %s (id=%s)", key, existing)
+        if edit_only:
+            return None
         message_id = await self._send(html)
         self._remember(key, message_id, status_value)
         return message_id
@@ -287,7 +259,6 @@ class TelegramCardSink:
         message_id = await self._send(html)
         self._state.close_notice_ids[key] = message_id
         self._state.last_statuses[key] = CardStatus.CLOSED.value
-        self._state.additions.pop(key, None)
         self._save_state()
         return message_id
 
@@ -295,8 +266,6 @@ class TelegramCardSink:
         self._state.message_ids[key] = message_id
         if status:
             self._state.last_statuses[key] = status
-        if status in TERMINAL_CARD_STATUSES or status in {CardStatus.PLANNED.value, CardStatus.FILLED.value}:
-            self._state.additions.pop(key, None)
         self._prepared_new_cycles.discard(key)
         self._save_state()
 
@@ -405,7 +374,6 @@ class TelegramCardSink:
             close_notice_ids=close_notice_ids,
             opened_at=opened_at,
             paused=paused,
-            additions=raw["additions"] if isinstance(raw.get("additions"), dict) else {},
         )
 
     def _save_state(self) -> None:
@@ -417,7 +385,6 @@ class TelegramCardSink:
             "last_statuses": self._state.last_statuses,
             "close_notice_ids": self._state.close_notice_ids,
             "opened_at": self._state.opened_at,
-            "additions": self._state.additions,
             "paused": self._state.paused,
         }
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")

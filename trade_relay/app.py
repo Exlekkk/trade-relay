@@ -13,13 +13,14 @@ from trade_relay.binance_watch import BinanceReadClient, UserDataWatch
 from trade_relay.book import AccountBook, CardChange
 from trade_relay.card import render_card
 from trade_relay.config import Config, ConfigError, load_config
-from trade_relay.models import CardStatus, ChangeReason, TradeCardState, card_key
+from trade_relay.models import CardStatus, ChangeReason, TradeCardState
 from trade_relay.settlement import reconcile_close
 from trade_relay.telegram_out import TelegramCardSink
 
 logger = logging.getLogger(__name__)
 SETTLEMENT_RETRIES = (1, 3, 8, 20, 45)
 ADD_EDIT_RETRIES = (1, 3, 8)
+POSITION_EDIT_DELAY = 0.25
 
 
 class TradeRelayApp:
@@ -94,7 +95,7 @@ class TradeRelayApp:
         card = None
         try:
             await self.watch.refresh_snapshot(notify=False)
-            self._reconcile_snapshot()
+            self.telegram.reconcile_snapshot(self.book.known_keys())
             card = self.book.latest_card()
         except Exception:
             snapshot_ok = False
@@ -123,15 +124,7 @@ class TradeRelayApp:
     async def handle_snapshot(self, changes: list[CardChange]) -> None:
         # Snapshot recovery is silent. A manual /update can publish a live
         # position; reconnecting on its own must never generate a new alert.
-        self._reconcile_snapshot()
-
-    def _reconcile_snapshot(self) -> None:
         self.telegram.reconcile_snapshot(self.book.known_keys())
-        for pos in self.book.positions.values():
-            key = card_key(pos.symbol, pos.position_side)
-            card = self.book.get_card(key)
-            if card and not card.additions.count and not card.opened_event_time and pos.update_time:
-                card.additions = self.telegram.additions_for(key, pos)
 
     async def handle_changes(self, changes: list[CardChange]) -> None:
         if self.telegram.is_paused():
@@ -156,22 +149,33 @@ class TradeRelayApp:
                     self._settlements.add(task)
                     task.add_done_callback(self._settlements.discard)
             return
+        if (change.reason == ChangeReason.POSITION and change.previous and change.previous.quantity
+                and change.card.quantity and change.card.quantity > change.previous.quantity):
+            # ACCOUNT_UPDATE can precede its trade. Give it a chance to join
+            # before editing α. A size update alone must never create a new alert.
+            anchor = self.telegram.message_id_for(change.key)
+            if anchor is not None:
+                self._schedule_edit(change.card, anchor, (POSITION_EDIT_DELAY, *ADD_EDIT_RETRIES))
+            return
         message_id = await self._publish(change.card)
         if change.reason == ChangeReason.ADDED and message_id is None:
             anchor = self.telegram.message_id_for(change.key)
             if anchor is not None:
-                task = asyncio.create_task(self._retry_add_edit(change.card, anchor), name="retry-add-edit")
-                self._add_edits.add(task)
-                task.add_done_callback(self._add_edits.discard)
+                self._schedule_edit(change.card, anchor, ADD_EDIT_RETRIES)
 
-    async def _retry_add_edit(self, card: TradeCardState, anchor: int) -> None:
-        for delay in ADD_EDIT_RETRIES:
+    def _schedule_edit(self, card: TradeCardState, anchor: int, delays: tuple[float, ...]) -> None:
+        task = asyncio.create_task(self._edit_position(card, anchor, delays), name="edit-position")
+        self._add_edits.add(task)
+        task.add_done_callback(self._add_edits.discard)
+
+    async def _edit_position(self, card: TradeCardState, anchor: int, delays: tuple[float, ...]) -> None:
+        for delay in delays:
             await asyncio.sleep(delay)
             async with self._stream_lock:
                 if (self.telegram.is_paused() or self.book.get_card(card.key) is not card
                         or self.telegram.message_id_for(card.key) != anchor):
                     return  # Newer changes already include this increase.
-                if await self._publish(card) is not None:
+                if await self._publish(card, edit_only=card.status != CardStatus.ADDED) is not None:
                     return
 
     async def _read_close(self, card: TradeCardState, *, timeout: float) -> TradeCardState:
@@ -226,19 +230,19 @@ class TradeRelayApp:
     def _remember_card(self, card: TradeCardState) -> None:
         if card.opened_event_time:
             self.telegram.remember_opened_at(card.key, card.opened_event_time)
-        if card.additions.count and card.status != CardStatus.CLOSED:
-            pos = self.book.positions.get((card.symbol, card.position_side))
-            if pos:
-                self.telegram.remember_additions(card.key, pos, card.additions)
 
-    async def _publish(self, card: TradeCardState) -> int | None:
+    async def _publish(self, card: TradeCardState, *, edit_only: bool = False) -> int | None:
         card = self._with_open_time(card)
         message_id = None
         # A trade discovered silently at startup may not have a group card.
         # For such a trade, send just the real close notice, never two cards.
         if card.status not in {CardStatus.CLOSED, CardStatus.CANCELED} or self.telegram.message_id_for(card.key):
             try:
-                message_id = await self.telegram.publish(card.key, self._render(card), status=card.status)
+                message_id = await self.telegram.publish(
+                    card.key, self._render(card), status=card.status, edit_only=edit_only,
+                )
+                if message_id is None:
+                    return None
                 logger.info("Updated card %s status=%s message_id=%s", card.key, card.status.value, message_id)
                 self._remember_card(card)
             except Exception:

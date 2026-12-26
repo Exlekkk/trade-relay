@@ -5,7 +5,7 @@ State transitions (per symbol + position side):
 * working entry, no position -> 开单 (or 已改价 after an entry-price change)
 * unfilled entry canceled -> 已撤单
 * position opened / entry filled -> 已开仓
-* same-side position grows -> 已加仓
+* another same-side order trades and increases the position -> 已加仓
 * reduce-only / close-position LIMIT (or algo TP) working -> 已挂平仓
 * that close-limit price amended -> 已改平仓
 * position size decreased but still open, no close limit -> 已减仓
@@ -15,7 +15,7 @@ State transitions (per symbol + position side):
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Iterable, Optional
 
@@ -23,7 +23,6 @@ from trade_relay.models import (
     TERMINAL_ALGO_STATUSES,
     TERMINAL_ORDER_STATUSES,
     ZERO,
-    AddHistory,
     CardChange,
     CardStatus,
     ChangeReason,
@@ -55,6 +54,55 @@ def _belongs(order: WorkingOrder, symbol: str, position_side: str) -> bool:
     return order.symbol == symbol and order.position_side == position_side
 
 
+def _has_entry_execution(order: WorkingOrder) -> bool:
+    return (order.is_entry() and order.order_id > 0
+            and order.status in {"PARTIALLY_FILLED", "FILLED"}
+            and ZERO < order.last_fill_qty <= order.filled_qty)
+
+
+@dataclass
+class _EntryMatch:
+    """Join a trade and a size increase by transaction time, in either arrival order."""
+
+    opener: int | None = None
+    partial_adds: set[int] = field(default_factory=set)
+    trades: dict[int, WorkingOrder] = field(default_factory=dict)
+    growth: tuple[int, Decimal] | None = None
+
+    def trade(self, order: WorkingOrder, timestamp: int) -> Decimal | None:
+        if order.order_id == self.opener:
+            return None
+        if self.growth and self.growth[0] == timestamp:
+            return self._match(order, self.growth[1])
+        self.trades[timestamp] = order
+        if len(self.trades) > 32:
+            self.trades.pop(next(iter(self.trades)))
+        return None
+
+    def position(self, timestamp: int, delta: Decimal) -> Decimal | None:
+        order = self.trades.get(timestamp)
+        self.trades = {t: o for t, o in self.trades.items() if t > timestamp}
+        self.growth = (timestamp, delta) if timestamp and delta > ZERO else None
+        if order is not None and self.growth:
+            return self._match(order, delta)
+        return None
+
+    def _match(self, order: WorkingOrder, delta: Decimal) -> Decimal | None:
+        if order.order_id == self.opener or order.last_fill_qty > delta:
+            return None
+        # After a snapshot or a missed opening trade, a cumulative execution
+        # larger than this increase could be the rest of the original entry.
+        if (self.opener is None and order.filled_qty > delta
+                and order.order_id not in self.partial_adds):
+            return None
+        self.growth = None
+        if order.status == "PARTIALLY_FILLED":
+            self.partial_adds.add(order.order_id)
+        else:
+            self.partial_adds.discard(order.order_id)
+        return delta
+
+
 class AccountBook:
     """Applies official USD-M snapshots and user-data events to card state."""
 
@@ -64,6 +112,7 @@ class AccountBook:
         self.positions: dict[tuple[str, str], Position] = {}
         self._cards: dict[str, TradeCardState] = {}
         self._entry_fills: dict[str, WorkingOrder] = {}
+        self._entry_matches: dict[str, _EntryMatch] = {}
         self._close_fills: dict[str, WorkingOrder] = {}
         self._realized_pnl: dict[str, Decimal] = {}
         # Total observed entries (including adds after reductions). This is a
@@ -117,6 +166,7 @@ class AccountBook:
 
     def _clear_cycle(self, key: str) -> None:
         self._entry_volume.pop(key, None)
+        self._entry_matches.pop(key, None)
         self._entry_fills.pop(key, None)
         self._close_fills.pop(key, None)
         self._realized_pnl.pop(key, None)
@@ -139,6 +189,7 @@ class AccountBook:
         old_cards = self._cards
         self._cards = {}
         self._entry_fills.clear()
+        self._entry_matches.clear()
         self._close_fills.clear()
         live_positions = {card_key(*k): p for k, p in self.positions.items()}
         keys = set(live_positions)
@@ -241,14 +292,28 @@ class AccountBook:
         else:
             self.orders[store_key] = order
 
+        match = self._entry_matches.get(key)
+        if match and terminal and not is_fill:
+            match.partial_adds.discard(order.order_id)
+        if not reducing and exec_type == "TRADE" and event_time > 0 and _has_entry_execution(order):
+            match = self._entry_matches.setdefault(key, _EntryMatch())
+            pos = self.positions.get((order.symbol, order.position_side))
+            if pos is None or event_time == self._opened_at.get(key):
+                if match.opener is None:
+                    match.opener = order.order_id
+            elif (self.track_additions and event_time >= self._position_times.get(key, 0)
+                  and (pos.amount > ZERO) == (order.side == "BUY")):
+                delta = match.trade(order, event_time)
+                if delta is not None:
+                    return self._publish(key, ChangeReason.ADDED, event_time, delta)
+
         reason = self._reason_for_order(order, execution_type, previous_order)
         return self._publish(key, reason, event_time)
 
     def awaiting_add(self, order: WorkingOrder, event_time: int) -> Position | None:
         """Only a same-direction fill newer than the last position may need REST."""
         key = card_key(order.symbol, order.position_side)
-        if (not order.is_entry() or order.filled_qty <= ZERO
-                or event_time <= self._position_times.get(key, 0)):
+        if not _has_entry_execution(order) or event_time <= self._position_times.get(key, 0):
             return None
         pos = self.positions.get((order.symbol, order.position_side))
         if pos is not None and (pos.amount > ZERO) == (order.side == "BUY"):
@@ -317,20 +382,21 @@ class AccountBook:
             self._clear_cycle(key)
             previous = None
         self.positions[key_tuple] = position
+        delta = abs(position.amount) - abs(previous.amount) if previous else ZERO
         if previous is None:
             self._entry_volume[key] = abs(position.amount)
         else:
-            self._entry_volume[key] = self._entry_volume.get(key, abs(previous.amount)) + max(
-                ZERO, abs(position.amount) - abs(previous.amount)
-            )
+            self._entry_volume[key] = self._entry_volume.get(key, abs(previous.amount)) + max(ZERO, delta)
         self._entry_fills.pop(key, None)
         self._close_fills.pop(key, None)
+        match = self._entry_matches.setdefault(key, _EntryMatch())
+        added = match.position(event_time, delta if self.track_additions else ZERO)
         if previous is None:
             self._remember_opened_at(key, event_time)
             reason = ChangeReason.FILL
-        elif abs(position.amount) > abs(previous.amount):
-            reason = ChangeReason.ADDED
-        elif abs(position.amount) < abs(previous.amount):
+        elif added is not None:
+            return self._publish(key, ChangeReason.ADDED, event_time, added)
+        elif delta < ZERO:
             reason = ChangeReason.FILL
         else:
             reason = ChangeReason.POSITION
@@ -419,15 +485,15 @@ class AccountBook:
             return ChangeReason.ENTRY_NEW
         return ChangeReason.POSITION
 
-    def _publish(self, key: str, reason: ChangeReason, event_time: int) -> list[CardChange]:
+    def _publish(
+        self, key: str, reason: ChangeReason, event_time: int, added: Decimal | None = None,
+    ) -> list[CardChange]:
         previous = self._cards.get(key)
         card = self._build_card(key, event_time=event_time)
         if card is None:
             return []
-        if reason == ChangeReason.ADDED and self.track_additions and previous and previous.quantity and card.quantity:
-            delta = card.quantity - previous.quantity
-            card = replace(card, status=CardStatus.ADDED, added_quantity=delta,
-                           additions=previous.additions.append(event_time, delta))
+        if reason == ChangeReason.ADDED and added is not None and card.status in OPEN_POSITION_STATUSES:
+            card = replace(card, status=CardStatus.ADDED, added_quantity=added)
         if previous and replace(card, updated_event_time=previous.updated_event_time) == previous:
             return []
         if card.status in {CardStatus.CLOSED, CardStatus.CANCELED}:
@@ -619,7 +685,6 @@ class AccountBook:
             updated_event_time=event_time or (previous.updated_event_time if previous else 0),
             opened_event_time=self._opened_at.get(key, 0),
             added_quantity=previous.added_quantity if previous and status == CardStatus.ADDED else None,
-            additions=previous.additions if previous and not pre_fill else AddHistory(),
             ledger=CloseLedger() if status == CardStatus.CLOSED else None,
             close_order_id=close_fill.order_id if pending_full_close and close_fill else None,
         )
@@ -665,7 +730,7 @@ class AccountBook:
                 and has_position
             ):
                 return CardStatus.REDUCED
-            if prev_status == CardStatus.REDUCED and has_position:
+            if prev_status == CardStatus.REDUCED and has_position and current_amount == prev_qty:
                 return CardStatus.REDUCED
             return CardStatus.FILLED
 

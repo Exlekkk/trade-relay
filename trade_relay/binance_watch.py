@@ -524,8 +524,11 @@ class UserDataWatch:
                 for pos in positions:
                     if (pos.symbol, pos.position_side) != key:
                         continue
+                    # Do not attach a stale or later REST position to this fill.
+                    if pos.update_time and pos.update_time < timestamp:
+                        break
                     if pos.amount * before.amount > ZERO and abs(pos.amount) > abs(before.amount):
-                        changes = self._book.apply_position(pos, event_time=timestamp)
+                        changes = self._book.apply_position(pos, event_time=pos.update_time or timestamp)
                         if changes:
                             await _maybe_await(self._on_changes, changes)
                     break

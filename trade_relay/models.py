@@ -262,22 +262,6 @@ class CloseLedger:
         return self.gross - self.commission + self.funding + self.clearing
 
 
-MAX_ADD_ROWS = 10
-
-
-@dataclass(frozen=True)
-class AddHistory:
-    """Confirmed same-direction increases in this position cycle."""
-
-    count: int = 0
-    total: Decimal = ZERO
-    recent: tuple[tuple[int, Decimal], ...] = ()
-
-    def append(self, timestamp: int, amount: Decimal) -> AddHistory:
-        rows = self.recent + ((timestamp, amount),)
-        return AddHistory(self.count + 1, self.total + amount, rows[-MAX_ADD_ROWS:])
-
-
 @dataclass
 class TradeCardState:
     key: str
@@ -302,7 +286,6 @@ class TradeCardState:
     added_quantity: Optional[Decimal] = None
     ledger: Optional[CloseLedger] = None
     close_order_id: Optional[int] = None
-    additions: AddHistory = field(default_factory=AddHistory)
 
     def with_status(self, status: CardStatus) -> "TradeCardState":
         return replace(self, status=status)
@@ -325,4 +308,3 @@ class LocalRelayState:
     close_notice_ids: dict[str, int] = field(default_factory=dict)
     opened_at: dict[str, int] = field(default_factory=dict)
     paused: bool = False
-    additions: dict[str, dict] = field(default_factory=dict)

@@ -56,7 +56,9 @@ class FakeSink:
             return
         self._opened_at[key] = event_time
 
-    async def publish(self, key: str, html: str, status: CardStatus | None = None) -> int:
+    async def publish(
+        self, key: str, html: str, status: CardStatus | None = None, *, edit_only: bool = False,
+    ) -> int:
         self.calls.append((key, html, status))
         return len(self.calls)
 
